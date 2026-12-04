@@ -910,6 +910,76 @@ class TestSkulptTypingIntegration(unittest.TestCase):
         self.assertIs(UserId(value), value)
         self.assertIsNot(UserId, int)
 
+    def test_dataclass_transform(self):
+        import typing
+        from typing import dataclass_transform
+
+        self.assertIn("dataclass_transform", typing.__all__)
+
+        @dataclass_transform()
+        def create_model(cls):
+            return cls
+
+        self.assertEqual(
+            create_model.__dataclass_transform__,
+            {
+                "eq_default": True,
+                "order_default": False,
+                "kw_only_default": False,
+                "frozen_default": False,
+                "field_specifiers": (),
+                "kwargs": {},
+            },
+        )
+
+        def my_field():
+            pass
+
+        @dataclass_transform(
+            eq_default=False,
+            order_default=True,
+            kw_only_default=True,
+            frozen_default=True,
+            field_specifiers=(my_field,),
+            extra_option=42,
+        )
+        class ModelBase:
+            pass
+
+        self.assertEqual(
+            ModelBase.__dataclass_transform__,
+            {
+                "eq_default": False,
+                "order_default": True,
+                "kw_only_default": True,
+                "frozen_default": True,
+                "field_specifiers": (my_field,),
+                "kwargs": {"extra_option": 42},
+            },
+        )
+
+        @dataclass_transform()
+        class ModelMeta(type):
+            pass
+
+        self.assertEqual(ModelMeta.__dataclass_transform__["eq_default"], True)
+
+        dec = dataclass_transform()
+
+        class A:
+            pass
+
+        class B:
+            pass
+
+        self.assertIs(dec(A), A)
+        self.assertIs(dec(B), B)
+        A.__dataclass_transform__["eq_default"] = False
+        self.assertTrue(B.__dataclass_transform__["eq_default"])
+
+        with self.assertRaises(TypeError):
+            dataclass_transform(True)
+
 
 if __name__ == '__main__':
     unittest.main()
