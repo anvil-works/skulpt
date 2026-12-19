@@ -461,8 +461,9 @@ const unhandledPythonObject = (obj) => {
                     DEBUG_SUSP_HANDLER in Sk.misceval.defaultHandlers;
                 if (!ret.optional || isDebugSusp) {
                     handedOff = true;
-                    const fiberContext = ctxApi.$popCowForHandoff();
-                    return Sk.misceval.$driveSuspension(ret, undefined, fiberContext);
+                    const fiber = ctxApi.$currentFiber();
+                    const fiberContext = ctxApi.$popCowForHandoff(ret);
+                    return Sk.misceval.$driveSuspension(ret, undefined, fiberContext, fiber);
                 }
                 ret = ret.resume();
             }
