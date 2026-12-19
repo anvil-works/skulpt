@@ -97,8 +97,8 @@ class SuspendedImport {
     }
 
     wouldCycle() {
-        // An import being resumed is on our call stack. A separate importer
-        // may itself be waiting on that stack.
+        // If A is already waiting for B, a resumed B importing A would
+        // deadlock. Follow the waits back to any importer on this stack.
         for (let dep = this; dep; dep = dep.waitingFor) {
             if (dep.resuming) {
                 return true;
@@ -109,7 +109,8 @@ class SuspendedImport {
 
     wait() {
         if (this.wouldCycle()) {
-            // Fall through to the partially initialised module in sys.modules.
+            // The module entered sys.modules before its body started this
+            // import cycle. Let the normal cache lookup return it.
             return;
         }
         if (!this.completion) {
@@ -168,7 +169,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     //dumpJS = true;
     var filename;
     var parentModName;
-    var parentModule;
+    var parentModule = relativeToPackage;
     var modNameSplit;
     var ret;
     var module;
@@ -344,13 +345,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             }
 
             const pyModName = new Sk.builtin.str(modname);
-            const pyAttrName = new Sk.builtin.str(name);
-
-            // Now we know this module exists, we can add it to the cache
-            Sk.sysmodules.mp$ass_subscript(pyModName, module);
-            if (relativeToPackage) {
-                relativeToPackage.tp$setattr(pyAttrName, module);
-            }
 
             modscope = Sk.global["eval"](finalcode);
             module.init$dict(pyModName, Sk.builtin.none.none$);
@@ -369,35 +363,23 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             if (co.filename && co.funcname !== "$builtinmodule") {
                 module["$d"]["__file__"] = new Sk.builtin.str(co.filename);
             }
-            const packageInitializing = relativeToPackage && relativeToPackage.$initializing;
-            const setInitializing = (v) => {
-                module.$initializing = v;
-                if (relativeToPackage && !packageInitializing) {
-                    relativeToPackage.$initializing = v;
-                }
-            };
-
-            setInitializing(true);
-            // our module might suspend so we need to wrap it in a suspendable try catch
-            // we can only setInitializing to false once the suspensions have completed
+            // As in importlib._load_unlocked, a cycle can find the module in
+            // sys.modules while its body runs. The parent only sees a finished child.
+            module.$initializing = true;
+            Sk.sysmodules.mp$ass_subscript(pyModName, module);
             return Sk.misceval.tryCatch(
-                () =>
-                    Sk.misceval.chain(modscope(module["$d"]), (rv) => {
-                        setInitializing(false);
-                        return rv;
-                    }),
-                (e) => {
+                () => Sk.misceval.chain(modscope(module["$d"]), (rv) => {
+                    module.$initializing = false;
+                    return rv;
+                }),
+                (error) => {
+                    module.$initializing = false;
                     try {
-                        // don't cache a module if it raised an exception on load
                         Sk.abstr.objectDelItem(Sk.sysmodules, pyModName);
-                    } catch {}
-                    if (relativeToPackage) {
-                        try {
-                            relativeToPackage.tp$setattr(pyAttrName, undefined);
-                        } catch {}
+                    } catch {
+                        // The module may already have removed itself.
                     }
-                    setInitializing(false);
-                    throw e;
+                    throw error;
                 }
             );
         }, function (modlocs) {
@@ -428,8 +410,8 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
             }
 
-            if (topLevelModuleToReturn) {
-                // Publish the leaf on its parent before releasing waiting importers.
+            if (parentModule) {
+                // Publish relative and dotted imports at the same point.
                 parentModule.tp$setattr(new Sk.builtin.str(modNameSplit[modNameSplit.length - 1]), module);
             }
             return module;
@@ -511,6 +493,29 @@ Sk.importBuiltinWithBody = function (name, dumpJS, body, canSuspend) {
     return Sk.importModuleInternal_(name, dumpJS, "__builtin__."+name, body, undefined, false, canSuspend);
 };
 
+// Like importlib._handle_fromlist, try to load missing package attributes
+// as children. They go through the same pending-import check as dotted imports.
+function loadFromList(pkg, fromlist) {
+    function loadChild(name) {
+        return Sk.misceval.chain(pkg.tp$getattr(name, true), (attr) => {
+            if (attr === undefined) {
+                return Sk.importModuleInternal_(name.v, undefined, undefined, undefined, pkg, true, true);
+            }
+        });
+    }
+
+    return Sk.misceval.iterArray(fromlist, (name) => {
+        if (name !== "*") {
+            return loadChild(new Sk.builtin.str(name));
+        }
+        return Sk.misceval.chain(pkg.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+            if (names) {
+                return Sk.misceval.iterFor(Sk.abstr.iter(names), loadChild);
+            }
+        });
+    });
+}
+
 Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     //print("Importing: ", JSON.stringify(name), JSON.stringify(fromlist), level);
     //if (name == "") { debugger; }
@@ -551,9 +556,6 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         throw new Sk.builtin.ImportError("Attempted relative import in non-package");
     }
 
-    var dottedName = name.split(".");
-    var firstDottedName = dottedName[0];
-
     return Sk.misceval.chain(undefined, function() {
         // Attempt local load first (and just fall through to global
         // case if level == -1 and we fail to load the top-level package)
@@ -576,43 +578,16 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
             return ret;
         }
     }, function(ret) {
-        // We might also have to load modules named by the fromlist.
-        // If there is no fromlist, we have reached the end of the lookup, return
-        if (!fromlist || fromlist.length === 0) {
+        if (!fromlist || !fromlist.length) {
             return ret;
-        } else {
-            // try to load from-names as modules from the file system
-            // if they are not present on the module itself
-            const chainedImports = [null];
-
-            const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
-            const leafModule = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
-            for (let i = 0; i < fromlist.length; i++) {
-                const fromName = fromlist[i];
-
-                if (fromName === "*") {
-                    continue;
-                }
-                // Relative imports bind the child on its package before executing
-                // the body, so an existing attribute may still be initialising.
-                chainedImports.push(() => Sk.misceval.chain(
-                    leafModule.tp$getattr(new Sk.builtin.str(fromName), true),
-                    (attr) => {
-                        if (attr === undefined || SuspendedImport.get(leafName + "." + fromName)) {
-                            return Sk.importModuleInternal_(fromName, undefined, undefined, undefined, leafModule, true, true);
-                        }
-                    }
-                ));
-            }
-
-            return Sk.misceval.chain(...chainedImports, function() {
-                // if there's a fromlist we want to return the leaf module
-                // (ret), not the toplevel namespace
-                Sk.asserts.assert(leafModule);
-                return leafModule;
-            });
         }
-
+        // With a fromlist the caller needs the leaf rather than the top-level package.
+        const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
+        const leaf = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
+        if (leaf.$d.__path__ === undefined) {
+            return leaf;
+        }
+        return Sk.misceval.chain(loadFromList(leaf, fromlist), () => leaf);
     }, function(ret) {
         if (saveSk !== Sk.globals) {
             Sk.globals = saveSk;
@@ -626,33 +601,34 @@ Sk.importFrom = function (module, name) {
         if (value !== undefined) {
             return value;
         }
-        // During a circular import a dotted child can be in sys.modules
-        // before its parent exposes it as an attribute.
-        const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(module.$d.__name__.v + "." + name.v));
-        if (child && child.$initializing) {
-            return child;
+        // Like CPython's _PyEval_ImportFrom, try sys.modules on any attribute
+        // miss. A cycle can reach an unpublished child, and a package can
+        // also delete the binding after the child finished loading.
+        const moduleName = module.$d.__name__;
+        if (moduleName instanceof Sk.builtin.str) {
+            const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(moduleName.v + "." + name.v));
+            if (child !== undefined) {
+                return child;
+            }
         }
         throw new Sk.builtin.ImportError("cannot import name '" + name.v + "' from " + module.sk$attrError());
     });
 };
 
 Sk.importStar = function (module, loc, global) {
-    function bind(name) {
-        const pending = SuspendedImport.get(module.$d.__name__.v + "." + name.v);
-        return Sk.misceval.chain(
-            pending && pending.wait(),
-            () => Sk.abstr.gattr(module, name, true),
-            (value) => {
-                loc[name.v] = value;
-            }
-        );
-    }
     return Sk.misceval.chain(module.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
         if (names) {
-            return Sk.misceval.iterFor(Sk.abstr.iter(names), bind);
+            return Sk.misceval.iterFor(Sk.abstr.iter(names), (name) =>
+                Sk.misceval.chain(Sk.abstr.gattr(module, name, true), (value) => {
+                    loc[name.v] = value;
+                })
+            );
         }
-        const publicNames = Object.getOwnPropertyNames(module["$d"]).filter((name) => !name.startsWith("_"));
-        return Sk.misceval.iterArray(publicNames, (name) => bind(new Sk.builtin.str(name)));
+        for (const name of Object.getOwnPropertyNames(module["$d"])) {
+            if (!name.startsWith("_")) {
+                loc[name] = module["$d"][name];
+            }
+        }
     });
 };
 

@@ -1826,28 +1826,12 @@ Compiler.prototype.cassert = function (s) {
     this.setBlock(end);
 };
 
-Compiler.prototype.cimportas = function (name, asname, mod) {
-    var attr;
-    var src = name.v;
-    var dotLoc = src.indexOf(".");
-    //print("src", src);
-    //print("dotLoc", dotLoc);
-    var cur = mod;
-    if (dotLoc !== -1) {
-        // if there's dots in the module name, __import__ will have returned
-        // the top-level module. so, we need to extract the actual module by
-        // getattr'ing up through the names, and then storing the leaf under
-        // the name it was to be imported as.
-        src = src.substr(dotLoc + 1);
-        //print("src now", src);
-        while (dotLoc !== -1) {
-            dotLoc = src.indexOf(".");
-            attr = dotLoc !== -1 ? src.substr(0, dotLoc) : src;
-            cur = this._gr("lattr", "Sk.abstr.gattr(", cur, ", new Sk.builtin.str('", attr, "'))");
-            src = src.substr(dotLoc + 1);
-        }
-    }
-    return this.nameop(asname, Sk.astnodes.Store, cur);
+// Both "from pkg import child" and "import pkg.child as alias" use
+// IMPORT_FROM in CPython, including its fallback for circular imports.
+Compiler.prototype.importFrom = function (s, mod, name) {
+    out("$ret = Sk.importFrom(", mod, ", new Sk.builtin.str('", name, "'));");
+    this._checkSuspension(s);
+    return this._gr("item", "$ret");
 };
 
 Compiler.prototype.cimport = function (s) {
@@ -1866,7 +1850,10 @@ Compiler.prototype.cimport = function (s) {
         mod = this._gr("module", "$ret");
 
         if (alias.asname) {
-            this.cimportas(alias.name, alias.asname, mod);
+            for (const name of alias.name.v.split(".").slice(1)) {
+                mod = this.importFrom(s, mod, name);
+            }
+            this.nameop(alias.asname, Sk.astnodes.Store, mod);
         } else {
             tmp = alias.name;
             lastDot = tmp.v.indexOf(".");
@@ -1882,7 +1869,6 @@ Compiler.prototype.cfromimport = function (s) {
     var storeName;
     var got;
     var alias;
-    var aliasOut;
     var mod;
     var i;
     var n = s.names.length;
@@ -1903,7 +1889,6 @@ Compiler.prototype.cfromimport = function (s) {
     mod = this._gr("module", "$ret");
     for (i = 0; i < n; ++i) {
         alias = s.names[i];
-        aliasOut = "'" + alias.name.v + "'";
         if (i === 0 && alias.name.v === "*") {
             Sk.asserts.assert(n === 1);
             out("$ret = Sk.importStar(", mod, ",$loc, $gbl);");
@@ -1911,9 +1896,7 @@ Compiler.prototype.cfromimport = function (s) {
             return;
         }
 
-        out("$ret = Sk.importFrom(", mod, ",new Sk.builtin.str(", aliasOut, "));");
-        this._checkSuspension(s);
-        got = this._gr("item", "$ret");
+        got = this.importFrom(s, mod, alias.name.v);
         storeName = alias.name;
         if (alias.asname) {
             storeName = alias.asname;
