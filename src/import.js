@@ -100,7 +100,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     var topLevelModuleToReturn = null;
     var relativePackageName = relativeToPackage !== undefined ? relativeToPackage.tp$getattr(Sk.builtin.str.$name) : undefined;
     var absolutePackagePrefix = relativePackageName !== undefined ? relativePackageName.v + "." : "";
-    var searchPath = relativeToPackage !== undefined ? relativeToPackage.tp$getattr(Sk.builtin.str.$path) : undefined;
     Sk.importSetUpPath(canSuspend);
 
     if (relativeToPackage && !relativePackageName) {
@@ -150,7 +149,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
                 parentModule = Sk.sysmodules.mp$subscript(new Sk.builtin.str(absolutePackagePrefix + parentModName));
                 searchFileName = modNameSplit[modNameSplit.length-1];
-                searchPath = parentModule.tp$getattr(Sk.builtin.str.$path);
             }
 
             module = new Sk.builtin.module();
@@ -159,7 +157,10 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 filename = name + ".py";
                 co = Sk.compile(suppliedPyBody, filename, "exec", canSuspend);
             } else {
-                co = Sk.misceval.chain(undefined, function() {
+                const path = parentModule && parentModule.tp$getattr(Sk.builtin.str.$path, true);
+                let searchPath;
+                co = Sk.misceval.chain(path, function(resolvedPath) {
+                    searchPath = resolvedPath;
                     // If an onBeforeImport method is supplied, call it and if
                     // the result is false or a string, prevent the import.
                     // This allows for a user to conditionally prevent the usage
@@ -516,25 +517,23 @@ Sk.importFrom = function (module, name) {
 };
 
 Sk.importStar = function (module, loc, global) {
-    var __all__ = module.tp$getattr(new Sk.builtin.str("__all__"));
-
-    if (__all__) {
-        for(let it = Sk.abstr.iter(__all__), i = it.tp$iternext();
-            i !== undefined; i = it.tp$iternext()) {
-
-            loc[i.v] = Sk.abstr.gattr(module, i);
+    return Sk.misceval.chain(module.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+        if (names) {
+            return Sk.misceval.iterFor(Sk.abstr.iter(names), (name) =>
+                Sk.misceval.chain(Sk.abstr.gattr(module, name, true), (value) => {
+                    loc[name.v] = value;
+                })
+            );
         }
-    } else {
         if (!module.$d) {
             throw new Sk.builtin.ImportError("from-import-* object has no __dict__ and no __all__");
         }
-        let props = Object["getOwnPropertyNames"](module["$d"]);
-        for (let i in props) {
-            if (props[i].charAt(0) != "_") {
-                loc[props[i]] = module["$d"][props[i]];
+        for (const name of Object.getOwnPropertyNames(module["$d"])) {
+            if (!name.startsWith("_")) {
+                loc[name] = module["$d"][name];
             }
         }
-    }
+    });
 };
 
 Sk.exportSymbol("Sk.importFrom", Sk.importFrom);

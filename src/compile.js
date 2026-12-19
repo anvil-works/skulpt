@@ -1891,7 +1891,8 @@ Compiler.prototype.cfromimport = function (s) {
         alias = s.names[i];
         if (i === 0 && alias.name.v === "*") {
             Sk.asserts.assert(n === 1);
-            out("Sk.importStar(", mod, ",$loc, $gbl);");
+            out("$ret = Sk.importStar(", mod, ",$loc, $gbl);");
+            this._checkSuspension(s);
             return;
         }
 
