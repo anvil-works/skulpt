@@ -2,7 +2,7 @@ import sys
 import unittest
 
 
-class CircularImportTests(unittest.TestCase):
+class ImportTests(unittest.TestCase):
 
     """See the docstrings of the modules being imported for the purpose of the
     test."""
@@ -59,6 +59,9 @@ class CircularImportTests(unittest.TestCase):
         self.assertIn('spam', errmsg)
         self.assertIn('partially initialized module', errmsg)
         self.assertIn('circular import', errmsg)
+        from .data import circular_imports
+        self.assertFalse(hasattr(circular_imports, "source"))
+        self.assertNotIn(circular_imports.__name__ + ".source", sys.modules)
 
     def test_circular_from_import(self):
         with self.assertRaises(ImportError) as cm:
@@ -69,6 +72,49 @@ class CircularImportTests(unittest.TestCase):
         )
         self.assertIn(".circular_imports.from_cycle1'", str(cm.exception))
         self.assertIn("(most likely due to a circular import)", str(cm.exception))
+
+    def test_dotted_self_import_as_alias(self):
+        import test_import.data.circular_imports.self_alias as child
+        self.assertIs(child.self_reference, child)
+
+    def test_blocked_child_is_not_an_export(self):
+        name = "test_import.data.blocked"
+        sys.modules[name] = None
+        try:
+            with self.assertRaises(ImportError):
+                from test_import.data import blocked
+        finally:
+            del sys.modules[name]
+
+    def test_relative_child_is_published_only_after_execution(self):
+        from .data import circular_imports
+        from .data.circular_imports import publishing
+        self.assertIs(publishing.self_reference, publishing)
+        self.assertFalse(publishing.visible_during_import)
+        self.assertNotIn("circular import", publishing.parent_error)
+        self.assertIs(circular_imports.publishing, publishing)
+
+    def test_star_import_loads_child_named_in_all(self):
+        from .data import star_reader
+        from .data.star import child
+        self.assertIs(star_reader.child, child)
+        self.assertEqual(child.value, 42)
+
+    def test_package_path_from_getattr(self):
+        from .data.dynamic_path import child
+        self.assertEqual(child.value, 42)
+
+    def test_import_from_non_module(self):
+        # A module can replace its own entry in sys.modules.
+        name = "test_import.data.replacement"
+        sys.modules[name] = 42
+        try:
+            with self.assertRaises(ImportError):
+                from test_import.data.replacement import missing
+            with self.assertRaises(ImportError):
+                exec("from test_import.data.replacement import *")
+        finally:
+            del sys.modules[name]
 
     # def test_unwritable_module(self):
     #     self.addCleanup(unload, "test.test_import.data.unwritable")

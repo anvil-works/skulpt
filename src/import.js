@@ -72,6 +72,11 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
+function removePartialModule(module, name) {
+    module.$initializing = false;
+    Sk.sysmodules.pop$item(name);
+}
+
 /**
  * @param {string} name name of module to import
  * @param {boolean=} dumpJS whether to output the generated js code
@@ -88,14 +93,13 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     var filename;
     var prev;
     var parentModName;
-    var parentModule;
+    var parentModule = relativeToPackage;
     var modNameSplit;
     var ret;
     var module;
     var topLevelModuleToReturn = null;
     var relativePackageName = relativeToPackage !== undefined ? relativeToPackage.tp$getattr(Sk.builtin.str.$name) : undefined;
     var absolutePackagePrefix = relativePackageName !== undefined ? relativePackageName.v + "." : "";
-    var searchPath = relativeToPackage !== undefined ? relativeToPackage.tp$getattr(Sk.builtin.str.$path) : undefined;
     Sk.importSetUpPath(canSuspend);
 
     if (relativeToPackage && !relativePackageName) {
@@ -145,21 +149,18 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
                 parentModule = Sk.sysmodules.mp$subscript(new Sk.builtin.str(absolutePackagePrefix + parentModName));
                 searchFileName = modNameSplit[modNameSplit.length-1];
-                searchPath = parentModule.tp$getattr(Sk.builtin.str.$path);
             }
 
-            // otherwise:
-            // - create module object
-            // - add module object to sys.modules
-            // - compile source to (function(){...});
-            // - run module and set the module locals returned to the module __dict__
             module = new Sk.builtin.module();
 
             if (typeof suppliedPyBody === "string") {
                 filename = name + ".py";
                 co = Sk.compile(suppliedPyBody, filename, "exec", canSuspend);
             } else {
-                co = Sk.misceval.chain(undefined, function() {
+                const path = parentModule && parentModule.tp$getattr(Sk.builtin.str.$path, true);
+                let searchPath;
+                co = Sk.misceval.chain(path, function(resolvedPath) {
+                    searchPath = resolvedPath;
                     // If an onBeforeImport method is supplied, call it and if
                     // the result is false or a string, prevent the import.
                     // This allows for a user to conditionally prevent the usage
@@ -257,13 +258,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             }
 
             const pyModName = new Sk.builtin.str(modname);
-            const pyAttrName = new Sk.builtin.str(name);
-
-            // Now we know this module exists, we can add it to the cache
-            Sk.sysmodules.mp$ass_subscript(pyModName, module);
-            if (relativeToPackage) {
-                relativeToPackage.tp$setattr(pyAttrName, module);
-            }
 
             modscope = Sk.global["eval"](finalcode);
             module.init$dict(pyModName, Sk.builtin.none.none$);
@@ -282,35 +276,18 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             if (co.filename && co.funcname !== "$builtinmodule") {
                 module["$d"]["__file__"] = new Sk.builtin.str(co.filename);
             }
-            const packageInitializing = relativeToPackage && relativeToPackage.$initializing;
-            const setInitializing = (v) => {
-                module.$initializing = v;
-                if (relativeToPackage && !packageInitializing) {
-                    relativeToPackage.$initializing = v;
-                }
-            };
-
-            setInitializing(true);
-            // our module might suspend so we need to wrap it in a suspendable try catch
-            // we can only setInitializing to false once the suspensions have completed
+            // As in importlib._load_unlocked, a cycle can find the module in
+            // sys.modules while its body runs. The parent only sees a finished child.
+            module.$initializing = true;
+            Sk.sysmodules.mp$ass_subscript(pyModName, module);
             return Sk.misceval.tryCatch(
-                () =>
-                    Sk.misceval.chain(modscope(module["$d"]), (rv) => {
-                        setInitializing(false);
-                        return rv;
-                    }),
-                (e) => {
-                    try {
-                        // don't cache a module if it raised an exception on load
-                        Sk.abstr.objectDelItem(Sk.sysmodules, pyModName);
-                    } catch {}
-                    if (relativeToPackage) {
-                        try {
-                            relativeToPackage.tp$setattr(pyAttrName, undefined);
-                        } catch {}
-                    }
-                    setInitializing(false);
-                    throw e;
+                () => Sk.misceval.chain(modscope(module["$d"]), (rv) => {
+                    module.$initializing = false;
+                    return rv;
+                }),
+                (error) => {
+                    removePartialModule(module, pyModName);
+                    throw error;
                 }
             );
         }, function (modlocs) {
@@ -345,18 +322,11 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
             }
 
-            if (topLevelModuleToReturn) {
-                // if we were a dotted name, then we want to return the top-most
-                // package. we store ourselves into our parent as an attribute
+            if (parentModule) {
+                // Publish relative and dotted imports at the same point.
                 parentModule.tp$setattr(new Sk.builtin.str(modNameSplit[modNameSplit.length - 1]), module);
-                //print("import returning parent module, modname", modname, "__name__", toReturn.tp$getattr("__name__").v);
-                return topLevelModuleToReturn;
             }
-
-
-            //print("name", name, "modname", modname, "returning leaf");
-            // otherwise we return the actual module that we just imported
-            return module;
+            return topLevelModuleToReturn || module;
         });
     });
 
@@ -421,6 +391,29 @@ Sk.importBuiltinWithBody = function (name, dumpJS, body, canSuspend) {
     return Sk.importModuleInternal_(name, dumpJS, "__builtin__."+name, body, undefined, false, canSuspend);
 };
 
+// Like importlib._handle_fromlist, try to load missing package attributes
+// as child modules, including the names listed in __all__ for a star import.
+function loadFromList(pkg, fromlist) {
+    function loadChild(name) {
+        return Sk.misceval.chain(pkg.tp$getattr(name, true), (attr) => {
+            if (attr === undefined) {
+                return Sk.importModuleInternal_(name.v, undefined, undefined, undefined, pkg, true, true);
+            }
+        });
+    }
+
+    return Sk.misceval.iterArray(fromlist, (name) => {
+        if (name !== "*") {
+            return loadChild(new Sk.builtin.str(name));
+        }
+        return Sk.misceval.chain(pkg.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+            if (names) {
+                return Sk.misceval.iterFor(Sk.abstr.iter(names), loadChild);
+            }
+        });
+    });
+}
+
 Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     //print("Importing: ", JSON.stringify(name), JSON.stringify(fromlist), level);
     //if (name == "") { debugger; }
@@ -461,9 +454,6 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         throw new Sk.builtin.ImportError("Attempted relative import in non-package");
     }
 
-    var dottedName = name.split(".");
-    var firstDottedName = dottedName[0];
-
     return Sk.misceval.chain(undefined, function() {
         // Attempt local load first (and just fall through to global
         // case if level == -1 and we fail to load the top-level package)
@@ -486,40 +476,19 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
             return ret;
         }
     }, function(ret) {
-        // We might also have to load modules named by the fromlist.
-        // If there is no fromlist, we have reached the end of the lookup, return
-        if (!fromlist || fromlist.length === 0) {
+        if (!fromlist || !fromlist.length) {
             return ret;
-        } else {
-            // try to load from-names as modules from the file system
-            // if they are not present on the module itself
-            const chainedImports = [null];
-
-            const leafModule = Sk.sysmodules.mp$subscript(
-                new Sk.builtin.str((relativeToPackageName || "") +
-                    ((relativeToPackageName && name) ? "." : "") +
-                    name));
-
-            for (let i = 0; i < fromlist.length; i++) {
-                const fromName = fromlist[i];
-
-                // "ret" is the module we're importing from
-                // Only import from file system if we have not found the fromName in the current module
-                if (fromName !== "*" && leafModule.tp$getattr(new Sk.builtin.str(fromName)) === undefined) {
-                    chainedImports.push(() =>
-                        Sk.importModuleInternal_(fromName, undefined, undefined, undefined, leafModule, true, true)
-                    );
-                }
-            }
-
-            return Sk.misceval.chain(...chainedImports, function() {
-                // if there's a fromlist we want to return the leaf module
-                // (ret), not the toplevel namespace
-                Sk.asserts.assert(leafModule);
-                return leafModule;
-            });
         }
-
+        // With a fromlist the caller needs the leaf rather than the top-level package.
+        const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
+        const leaf = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
+        // Like CPython, let module __getattr__ supply a package's __path__.
+        return Sk.misceval.chain(leaf.tp$getattr(Sk.builtin.str.$path, true), (path) => {
+            if (path === undefined) {
+                return leaf;
+            }
+            return Sk.misceval.chain(loadFromList(leaf, fromlist), () => leaf);
+        });
     }, function(ret) {
         if (saveSk !== Sk.globals) {
             Sk.globals = saveSk;
@@ -528,27 +497,46 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     });
 };
 
-Sk.importStar = function (module, loc, global) {
-    var __all__ = module.tp$getattr(new Sk.builtin.str("__all__"));
-
-    if (__all__) {
-        // TODO this does not support naming *modules* in __all__,
-        // only variables
-        for(let it = Sk.abstr.iter(__all__), i = it.tp$iternext();
-            i !== undefined; i = it.tp$iternext()) {
-
-            loc[i.v] = Sk.abstr.gattr(module, i);
+Sk.importFrom = function (module, name) {
+    return Sk.misceval.chain(module.tp$getattr(name, true), (value) => {
+        if (value !== undefined) {
+            return value;
         }
-    } else {
-        let props = Object["getOwnPropertyNames"](module["$d"]);
-        for (let i in props) {
-            if (props[i].charAt(0) != "_") {
-                loc[props[i]] = module["$d"][props[i]];
+        // Like CPython's _PyEval_ImportFrom, try sys.modules on any attribute
+        // miss. A cycle can reach an unpublished child, and a package can
+        // also delete the binding after the child finished loading.
+        const moduleName = module.$d && module.$d.__name__;
+        if (moduleName instanceof Sk.builtin.str) {
+            const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(moduleName.v + "." + name.v));
+            if (child !== undefined && child !== Sk.builtin.none.none$) {
+                return child;
             }
         }
-    }
+        throw new Sk.builtin.ImportError("cannot import name '" + name.v + "' from " + module.sk$attrError());
+    });
 };
 
+Sk.importStar = function (module, loc, global) {
+    return Sk.misceval.chain(module.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+        if (names) {
+            return Sk.misceval.iterFor(Sk.abstr.iter(names), (name) =>
+                Sk.misceval.chain(Sk.abstr.gattr(module, name, true), (value) => {
+                    loc[name.v] = value;
+                })
+            );
+        }
+        if (!module.$d) {
+            throw new Sk.builtin.ImportError("from-import-* object has no __dict__ and no __all__");
+        }
+        for (const name of Object.getOwnPropertyNames(module["$d"])) {
+            if (!name.startsWith("_")) {
+                loc[name] = module["$d"][name];
+            }
+        }
+    });
+};
+
+Sk.exportSymbol("Sk.importFrom", Sk.importFrom);
 Sk.exportSymbol("Sk.importMain", Sk.importMain);
 Sk.exportSymbol("Sk.importMainWithBody", Sk.importMainWithBody);
 Sk.exportSymbol("Sk.importBuiltinWithBody", Sk.importBuiltinWithBody);
