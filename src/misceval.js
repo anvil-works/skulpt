@@ -56,8 +56,8 @@ Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
     while (susp instanceof Sk.misceval.Suspension) {
         if (!susp.optional) {
-            Sk.misceval.context.$abortSuspension(susp);
             const err = new Sk.builtin.SuspensionError(message || "Cannot call a function that blocks or suspends here");
+            Sk.misceval.context.$abortSuspension(susp, err);
             let prev_susp = susp;
             const tb = [];
             while (prev_susp != null) {
@@ -932,7 +932,7 @@ const SUSP_YIELD = "Sk.yield";
  */
 Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers, context) {
     const ctxApi = Sk.misceval.context;
-    let fiberContext;
+    let fiberContext, fiber;
     if (context !== undefined) {
         if (!(context instanceof ctxApi.Context)) {
             return Promise.reject(new Sk.builtin.TypeError("context must be an Sk.misceval.context.Context"));
@@ -952,8 +952,11 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers, context) {
         ctxApi.$pushFiber(fiberContext);
         try {
             r = suspendablefn();
+            if (r instanceof Sk.misceval.Suspension) {
+                fiber = ctxApi.$currentFiber();
+            }
         } finally {
-            const materialized = ctxApi.$popFiber(fiberContext);
+            const materialized = ctxApi.$popFiber(fiberContext, r);
             if (materialized !== null) {
                 fiberContext = materialized;
                 acquired = true;
@@ -972,7 +975,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers, context) {
         return Promise.reject(e);
     }
 
-    return Sk.misceval.$driveSuspension(r, suspHandlers, fiberContext);
+    return Sk.misceval.$driveSuspension(r, suspHandlers, fiberContext, fiber);
 };
 Sk.exportSymbol("Sk.misceval.asyncToPromise", Sk.misceval.asyncToPromise);
 
@@ -984,18 +987,20 @@ Sk.exportSymbol("Sk.misceval.asyncToPromise", Sk.misceval.asyncToPromise);
  * @param {Sk.misceval.Suspension} initialSusp
  * @param {Object=} suspHandlers
  * @param {?Sk.misceval.context.Context=} fiberContext
+ * @param {Object} fiber execution that owns the suspension
  * @return {Promise}
  */
-Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext) {
+Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext, fiber) {
     const ctxApi = Sk.misceval.context;
-    let activeFiber = fiberContext === undefined ? null : fiberContext;
+    let activeContext = fiberContext === undefined ? null : fiberContext;
 
-    return new Promise(function (resolve, reject) {
+    const completion = new Promise(function (resolve, reject) {
         let settled = false;
         const releaseFiber = function () {
             if (!settled) {
                 settled = true;
-                ctxApi.$release(activeFiber);
+                fiber.waitingFor = null;
+                ctxApi.$release(activeContext);
             }
         };
         const finishResolve = function (val) {
@@ -1006,21 +1011,24 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
             releaseFiber();
             reject(err);
         };
-        const exitFiber = function () {
-            const materialized = ctxApi.$popFiber(activeFiber);
+        const exitFiber = function (result) {
+            const materialized = ctxApi.$popFiber(activeContext, result);
             if (materialized !== null) {
-                activeFiber = materialized;
+                activeContext = materialized;
             }
         };
         const callInFiber = function (fn, self, args) {
             if (settled) {
                 throw new Sk.builtin.RuntimeError("suspension already settled");
             }
-            ctxApi.$pushFiber(activeFiber);
+            fiber.waitingFor = null;
+            ctxApi.$pushFiber(activeContext, fiber, self);
+            let result;
             try {
-                return args !== undefined ? fn.apply(self, args) : fn.call(self);
+                result = args !== undefined ? fn.apply(self, args) : fn.call(self);
+                return result;
             } finally {
-                exitFiber();
+                exitFiber(result);
             }
         };
         const findHandler = function (type) {
@@ -1059,11 +1067,21 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
 
                 while (r instanceof Sk.misceval.Suspension) {
                     const type = r.data["type"];
+                    if (type === SUSP_PROMISE) {
+                        // A module may start a callback which imports it, then
+                        // block on that callback. Neither fiber can now finish.
+                        const promise = r.data["promise"];
+                        if (!fiber.beginWait(promise)) {
+                            const error = new Sk.builtin.SuspensionError("Circular wait between fibers");
+                            ctxApi.$abortSuspension(r, error);
+                            throw error;
+                        }
+                    }
                     const handler = findHandler(type);
 
                     if (handler) {
                         // Handler scheduling runs outside the fiber context while the
-                        // deferred `susp.resume()` call re-enters `activeFiber`.
+                        // deferred `susp.resume()` call re-enters `activeContext`.
                         const origResume = r.resume;
                         const susp = r;
                         susp.resume = function () {
@@ -1075,12 +1093,12 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
                             handlerPromise = handler(susp);
                         } catch (e) {
                             susp.resume = origResume;
-                            ctxApi.$abortSuspension(susp);
+                            ctxApi.$abortSuspension(susp, e);
                             throw e;
                         }
                         if (handlerPromise) {
                             handlerPromise.then(handleResponse, function (err) {
-                                ctxApi.$abortSuspension(susp);
+                                ctxApi.$abortSuspension(susp, err);
                                 finishReject(err);
                             });
                             return;
@@ -1103,7 +1121,7 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
                         return;
                     } else if (r.optional) {
                         // Unhandled optional suspensions resume synchronously in one context slice.
-                        ctxApi.$pushFiber(activeFiber);
+                        ctxApi.$pushFiber(activeContext, fiber, r);
                         try {
                             do {
                                 r = r.resume();
@@ -1116,12 +1134,13 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
                                 !findHandler(r.data["type"])
                             );
                         } finally {
-                            exitFiber();
+                            exitFiber(r);
                         }
                     } else {
                         // Unhandled, non-optional suspension.
-                        ctxApi.$abortSuspension(r);
-                        throw new Sk.builtin.SuspensionError("Unhandled non-optional suspension of type '" + r.data["type"] + "'");
+                        const error = new Sk.builtin.SuspensionError("Unhandled non-optional suspension of type '" + r.data["type"] + "'");
+                        ctxApi.$abortSuspension(r, error);
+                        throw error;
                     }
                 }
 
@@ -1131,6 +1150,7 @@ Sk.misceval.$driveSuspension = function (initialSusp, suspHandlers, fiberContext
             }
         })(initialSusp);
     });
+    return fiber.own(completion);
 };
 
 Sk.misceval.applyAsync = function (suspHandlers, func, kwdict, varargseq, kws, args) {

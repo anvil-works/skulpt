@@ -99,14 +99,21 @@ function notifyVarListeners(cvar, nextVal, prevVal) {
  * Diff all watched variables across a context switch (`prevCtx` -> `nextCtx`)
  * and invoke `onChange` listeners for any variable whose effective value changed.
  */
-function notifyContextSwitch(prevCtx, nextCtx) {
+function notifyContextSwitch(prevCtx, nextCtx, pending) {
     if (watchedVars.size === 0 || prevCtx === nextCtx) {
         return;
     }
-    const vars = Array.from(watchedVars);
-    for (let i = 0; i < vars.length; i++) {
-        const cvar = vars[i];
-        notifyVarListeners(cvar, effectiveValue(nextCtx, cvar), effectiveValue(prevCtx, cvar));
+    try {
+        for (const cvar of Array.from(watchedVars)) {
+            notifyVarListeners(cvar, effectiveValue(nextCtx, cvar), effectiveValue(prevCtx, cvar));
+        }
+    } catch (error) {
+        // On entry the caller cannot resume the old suspension. On exit it
+        // cannot hand the next one to the scheduler. Release either stack.
+        if (pending instanceof Sk.misceval.Suspension) {
+            abortSuspension(pending, error);
+        }
+        throw error;
     }
 }
 
@@ -115,15 +122,17 @@ function notifyContextSwitch(prevCtx, nextCtx) {
  * `activeContext` and `cowActive`, and notify watched variables if the active
  * context changed.
  */
-function restoreStackFrame(exitedCtx) {
+function restoreStackFrame(exitedCtx, pending) {
     stackTop--;
+    activeFiber = savedFiberStack[stackTop];
+    savedFiberStack[stackTop] = null;
     const prevCtx = savedCtxStack[stackTop];
     const prevCow = savedCowStack[stackTop];
     savedCtxStack[stackTop] = null;
     activeContext = prevCtx;
     cowActive = prevCow;
     if (watchedVars.size > 0 && exitedCtx !== prevCtx) {
-        notifyContextSwitch(exitedCtx, prevCtx);
+        notifyContextSwitch(exitedCtx, prevCtx, pending);
     }
 }
 
@@ -164,21 +173,23 @@ function releaseContext(ctx) {
  * Execute one synchronous slice `fn()` with `ctx` active (used by `Context.run`
  * and its suspension wrapper), restoring the caller's context on exit or throw.
  */
-function runOwnedSlice(ctx, fn) {
+function runOwnedSlice(ctx, fn, pending) {
+    let result;
     const prevCtx = activeContext;
     const prevCow = cowActive;
     activeContext = ctx;
     cowActive = false;
     try {
         if (watchedVars.size > 0 && prevCtx !== ctx) {
-            notifyContextSwitch(prevCtx, ctx);
+            notifyContextSwitch(prevCtx, ctx, pending);
         }
-        return fn();
+        result = fn();
+        return result;
     } finally {
         activeContext = prevCtx;
         cowActive = prevCow;
         if (watchedVars.size > 0 && prevCtx !== ctx) {
-            notifyContextSwitch(ctx, prevCtx);
+            notifyContextSwitch(ctx, prevCtx, result);
         }
     }
 }
@@ -206,7 +217,7 @@ function wrapSuspensionForContext(ctx, susp) {
         try {
             const res = runOwnedSlice(ctx, function () {
                 return susp.resume();
-            });
+            }, susp);
             if (res instanceof Sk.misceval.Suspension) {
                 stillSuspended = true;
                 return wrapSuspensionForContext(ctx, res);
@@ -223,14 +234,18 @@ function wrapSuspensionForContext(ctx, susp) {
 
 /**
  * Walk a `Suspension` and its `.child` chain, invoking any `$onAbort` hooks so
- * `Context.run` ownership is released when a suspension is rejected or discarded
+ * contexts and pending imports are released when a suspension is rejected or discarded
  * without ever being resumed.
  */
-function abortSuspension(susp) {
+function abortSuspension(susp, error) {
+    // This caller has abandoned the promise. Other waiters still see any rejection.
+    if (susp.data && susp.data.type === "Sk.promise") {
+        Promise.resolve(susp.data.promise).catch(() => {});
+    }
     let cur = susp;
     while (cur != null) {
         if (typeof cur.$onAbort === "function") {
-            cur.$onAbort();
+            cur.$onAbort(error);
         }
         cur = cur.child;
     }
@@ -517,6 +532,56 @@ const savedCtxStack = [];
 const savedCowStack = [];
 let stackTop = 0;
 
+// Context.run can change the context within a fiber. A callback can also
+// inherit context variables while starting an independent fiber. Give each
+// execution its own identity, allocated only on import or suspension.
+let activeFiber = null;
+const savedFiberStack = [];
+const promiseOwners = new WeakMap();
+
+class Fiber {
+    constructor() {
+        this.waitingFor = null;
+    }
+
+    own(promise) {
+        promiseOwners.set(promise, this);
+        return promise;
+    }
+
+    release(promise) {
+        // A module can finish long before its fiber. Remove the edge now,
+        // even if the waiter's promise callback has yet to run.
+        promiseOwners.delete(promise);
+    }
+
+    beginWait(promise) {
+        if (this.wouldCycle(promiseOwners.get(promise))) {
+            return false;
+        }
+        this.waitingFor = promise;
+        return true;
+    }
+
+    // Only direct Skulpt promises have a known owner. A host may wrap a
+    // promise or combine several, in which case we cannot infer who runs it.
+    wouldCycle(owner) {
+        for (let other = owner; other; other = promiseOwners.get(other.waitingFor)) {
+            if (other === this) {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+function currentFiber() {
+    if (!activeFiber) {
+        activeFiber = new Fiber();
+    }
+    return activeFiber;
+}
+
 /**
  * Return the currently active execution `Context`. Materializes a private `Context`
  * (marked `_entered = true`) if called inside a lazy fiber or COW FFI callback.
@@ -557,18 +622,21 @@ function snapshotIfNonEmpty() {
 
 /**
  * Enter a fiber slice (`fiberCtx` is an acquired `Context`, or `null` for a lazy
- * fiber). Rolls back the stack push cleanly if an `onChange` listener throws.
+ * fiber). Pass the original fiber and suspended frame when resuming.
+ * A throwing listener aborts that frame and rolls back the stack push.
  */
-function pushFiber(fiberCtx) {
+function pushFiber(fiberCtx, fiber, pending) {
     const prevCtx = activeContext;
+    savedFiberStack[stackTop] = activeFiber;
     savedCtxStack[stackTop] = prevCtx;
     savedCowStack[stackTop] = cowActive;
     stackTop++;
+    activeFiber = fiber;
     activeContext = fiberCtx;
     cowActive = false;
     if (watchedVars.size > 0 && prevCtx !== fiberCtx) {
         try {
-            notifyContextSwitch(prevCtx, fiberCtx);
+            notifyContextSwitch(prevCtx, fiberCtx, pending);
         } catch (e) {
             restoreStackFrame(fiberCtx);
             throw e;
@@ -581,11 +649,11 @@ function pushFiber(fiberCtx) {
  * materialized a `Context` during the slice, returns that newly created `Context` so
  * `asyncToPromise` / `$driveSuspension` can reuse it across subsequent resumes.
  */
-function popFiber(fiberCtx) {
+function popFiber(fiberCtx, result) {
     const exitedCtx = activeContext;
     const materialized = fiberCtx === null && exitedCtx !== null ? exitedCtx : null;
     try {
-        restoreStackFrame(exitedCtx);
+        restoreStackFrame(exitedCtx, result);
     } catch (e) {
         if (materialized !== null) {
             releaseContext(materialized);
@@ -600,9 +668,11 @@ function popFiber(fiberCtx) {
  * active `Context` read-only with zero allocations.
  */
 function pushCow() {
+    savedFiberStack[stackTop] = activeFiber;
     savedCtxStack[stackTop] = activeContext;
     savedCowStack[stackTop] = cowActive;
     stackTop++;
+    activeFiber = null;
     cowActive = true;
 }
 
@@ -626,7 +696,7 @@ function popCow() {
  *
  * @return {?Context}
  */
-function popCowForHandoff() {
+function popCowForHandoff(result) {
     const exitedCtx = activeContext;
     let handedCtx = null;
     if (!cowActive) {
@@ -637,7 +707,7 @@ function popCowForHandoff() {
         handedCtx._entered = true;
     }
     try {
-        restoreStackFrame(exitedCtx);
+        restoreStackFrame(exitedCtx, result);
     } catch (e) {
         releaseContext(handedCtx);
         throw e;
@@ -658,6 +728,7 @@ Sk.misceval.context = {
     $release: releaseContext,
     $abortSuspension: abortSuspension,
     $snapshotIfNonEmpty: snapshotIfNonEmpty,
+    $currentFiber: currentFiber,
     $pushFiber: pushFiber,
     $popFiber: popFiber,
     $pushCow: pushCow,
