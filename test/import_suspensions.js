@@ -48,8 +48,7 @@ async function run() {
         assert.strictEqual(caller.$d.marker, pkg.$d.shared.$d.Marker);
     }
 
-    // A dotted import publishes the child on its parent only after its body
-    // finishes. Its sibling can still access the module in a circular import.
+    // In a circular import, b can read a.x before the package exposes a.
     sources["./cycle/__init__.py"] = "";
     sources["./cycle/a.py"] = () => suspend(Promise.resolve("x = 1\nfrom . import b\n"));
     sources["./cycle/b.py"] = () => suspend(Promise.resolve("from . import a\ny = a.x\n"));
@@ -66,8 +65,26 @@ async function run() {
     sources["./broken.py"] = () => suspend(Promise.reject(new Sk.builtin.RuntimeError("Reload the app")));
     const reload = (error) => error instanceof Sk.builtin.RuntimeError && /Reload the app/.test(String(error));
     await Promise.all([assert.rejects(load("broken"), reload), assert.rejects(load("broken"), reload)]);
+    // A synchronous reader cannot wait. Its abandoned suspension must not
+    // cause an unhandled rejection when the original import fails.
+    const broken = load("broken");
+    assert.throws(() => Sk.importModule("broken", false, false), Sk.builtin.SuspensionError);
+    await assert.rejects(broken, reload);
     sources["./broken.py"] = "value = 42\n";
     assert.strictEqual((await load("broken")).$d.value.v, 42);
+
+    // A synchronous builtin can start a chain of suspendable imports.
+    // Retrying must execute both partial modules and read the child again.
+    sources["./outer.js"] = `
+function $builtinmodule() {
+    return Sk.misceval.chain(Sk.importModule("middle", false, true), (middle) => ({ value: middle.$d.value }));
+}
+`;
+    sources["./middle.py"] = "from broken_child import value\n";
+    sources["./broken_child.py"] = () => suspend(Promise.reject(new Sk.builtin.RuntimeError("Offline")));
+    assert.throws(() => Sk.importModule("outer", false, false), Sk.builtin.SuspensionError);
+    sources["./broken_child.py"] = "value = 42\n";
+    assert.strictEqual((await load("outer")).$d.value.v, 42);
 
     // Module __getattr__ may suspend and need not cache its result.
     Sk.builtins.resolve_export = new Sk.builtin.func((name) => suspend(Promise.resolve(name)));

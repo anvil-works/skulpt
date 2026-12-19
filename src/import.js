@@ -78,10 +78,16 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
+function removePartialModule(module, name) {
+    module.$initializing = false;
+    Sk.sysmodules.pop$item(name);
+}
+
 // Only the original caller may resume the import. Other callers wait for
 // the leaf module, even when the original caller requested a dotted name.
 class SuspendedImport {
-    constructor(name) {
+    constructor(name, module) {
+        this.module = module;
         // Starting a new program replaces sys.modules and its pending imports.
         if (!Sk.sysmodules.$pendingImports) {
             Sk.sysmodules.$pendingImports = new Map();
@@ -120,14 +126,28 @@ class SuspendedImport {
             });
         }
         const waiter = Sk.misceval.promiseToSuspension(this.completion);
-        // Suspension forwards child.data up the stack to the importing module's follow().
+        // Nested imports resume on the same stack. Only waiting for a separate
+        // importer needs an explicit link. Suspension forwards data to follow().
         waiter.data.$waitingFor = this;
         return waiter;
+    }
+
+    fail(error) {
+        this.imports.delete(this.name);
+        if (this.module.$initializing) {
+            removePartialModule(this.module, new Sk.builtin.str(this.name));
+        }
+        if (this.reject) {
+            this.reject(error);
+        }
     }
 
     follow(child) {
         this.waitingFor = child.data && child.data.$waitingFor;
         const suspension = new Sk.misceval.Suspension(undefined, child);
+        // Only the owner can finish this import. If its stack is discarded,
+        // release the entry so a later import can start again.
+        suspension.$onDiscard = (error) => this.fail(error);
         suspension.resume = () => {
             this.resuming = true;
             try {
@@ -141,10 +161,7 @@ class SuspendedImport {
                 }
                 return result;
             } catch (error) {
-                this.imports.delete(this.name);
-                if (this.reject) {
-                    this.reject(error);
-                }
+                this.fail(error);
                 throw error;
             } finally {
                 this.resuming = false;
@@ -219,14 +236,13 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
         if (prev !== undefined) {
             return prev;
         }
-        // not in sys.modules, continue
 
         const result = Sk.misceval.chain(undefined, function() {
             var codeAndPath, co, googClosure;
             var searchFileName = name;
             var result;
 
-            // If we're inside a package, look search using its __path__
+            // Search for the last component inside its parent package.
             if (modNameSplit.length > 1) {
                 if (!topLevelModuleToReturn) {
                     return undefined;
@@ -236,11 +252,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 searchPath = parentModule.tp$getattr(Sk.builtin.str.$path);
             }
 
-            // otherwise:
-            // - create module object
-            // - add module object to sys.modules
-            // - compile source to (function(){...});
-            // - run module and set the module locals returned to the module __dict__
             module = new Sk.builtin.module();
 
             if (typeof suppliedPyBody === "string") {
@@ -373,12 +384,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                     return rv;
                 }),
                 (error) => {
-                    module.$initializing = false;
-                    try {
-                        Sk.abstr.objectDelItem(Sk.sysmodules, pyModName);
-                    } catch {
-                        // The module may already have removed itself.
-                    }
+                    removePartialModule(module, pyModName);
                     throw error;
                 }
             );
@@ -417,8 +423,10 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             return module;
         });
 
-        if (canSuspend && result instanceof Sk.misceval.Suspension) {
-            return new SuspendedImport(modname).follow(result);
+        // A builtin can suspend even for a synchronous caller. It needs
+        // the same cleanup if retryOptionalSuspensionOrThrow discards it.
+        if (result instanceof Sk.misceval.Suspension) {
+            return new SuspendedImport(modname, module).follow(result);
         }
         return result;
     }, function(leaf) {

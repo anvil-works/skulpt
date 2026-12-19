@@ -16,6 +16,7 @@ Sk.misceval = {};
    data: <copied down from innermost level>,
    optional: <if true, can be resumed immediately (eg debug stops)>,
    child: <Suspension, or null if we are the innermost level>,
+   $onDiscard: <optional cleanup if the caller cannot resume this frame>,
    $blk: <>, $loc: <>, $gbl: <>, $exc: <>, $err: <>, [$cell: <>],
   }
 */
@@ -48,7 +49,7 @@ Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 
 /**
  * @description
- * Well this seems pretty obvious by the name what it should do..
+ * Resume optional suspensions synchronously. Discard a blocking stack before throwing.
  *
  * @param {Sk.misceval.Suspension} susp
  * @param {string=} message
@@ -57,9 +58,17 @@ Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
     while (susp instanceof Sk.misceval.Suspension) {
         if (!susp.optional) {
             const err = new Sk.builtin.SuspensionError(message || "Cannot call a function that blocks or suspends here");
+            // This caller cannot observe a later rejection. Other callers
+            // waiting on the same promise still receive the original error.
+            if (susp.data && susp.data.type === SUSP_PROMISE) {
+                Promise.resolve(susp.data.promise).catch(() => {});
+            }
             let prev_susp = susp;
             const tb = [];
             while (prev_susp != null) {
+                if (prev_susp.$onDiscard) {
+                    prev_susp.$onDiscard(err);
+                }
                 if (prev_susp.$lineno) {
                     // compile code added attributes so fill the traceback
                     tb.push({ filename: prev_susp.$filename, lineno: prev_susp.$lineno, colno: prev_susp.$colno });
@@ -988,8 +997,8 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                             // resumed immediately, and we go around the loop again.
                             r = r.resume();
                         } else {
-                            // Unhandled, non-optional suspension.
-                            throw new Sk.builtin.SuspensionError("Unhandled non-optional suspension of type '" + r.data["type"] + "'");
+                            // A missing host handler also abandons the stack.
+                            Sk.misceval.retryOptionalSuspensionOrThrow(r, "Unhandled non-optional suspension of type '" + type + "'");
                         }
                     }
 
