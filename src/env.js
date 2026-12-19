@@ -10,10 +10,12 @@
  *
  * output: Replacable output redirection (called from print, etc.).
  * read: Replacable function to load modules with (called via import, etc.)
- * shouldWaitForImport(promise): Return true only for operations such as
- * source downloads that can finish independently of Python. Other importers
- * may wait for this promise. Waiting for a Python callback can deadlock.
- * Omit this option to disable waiting on the next call to configure.
+ * shouldWaitForImport(suspension): Called for Sk.promise suspensions during
+ * module execution. Mark the operation on suspension.data, which enclosing
+ * frames share even when the suspension itself is wrapped. Return true only
+ * for operations that can finish independently of Python, such as source
+ * downloads. Waiting for a Python callback can deadlock.
+ * Omitting this option in a later call to configure disables waiting.
  * sysargv: Setable to emulate arguments to the script. Should be an array of JS
  * strings.
  * syspath: Setable to emulate PYTHONPATH environment variable (for finding
@@ -78,7 +80,7 @@ Sk.python3 = {
 };
 
 let importWaitHook;
-exports.shouldWaitForImport = (promise) => importWaitHook && importWaitHook(promise);
+exports.shouldWaitForImport = (suspension) => importWaitHook && importWaitHook(suspension);
 
 Sk.configure = function (options) {
     "use strict";

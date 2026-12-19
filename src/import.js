@@ -85,7 +85,7 @@ function trackImportWait(module, result) {
         return result;
     }
     const data = result.data;
-    if (data && data.type === "Sk.promise" && (waitingForModule.has(data) || shouldWaitForImport(data.promise))) {
+    if (data && data.type === "Sk.promise" && (waitingForModule.has(data) || shouldWaitForImport(result))) {
         module.$importWait = data;
     }
     const frame = new Sk.misceval.Suspension(undefined, result);

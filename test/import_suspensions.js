@@ -3,12 +3,11 @@ const fs = require("fs");
 require("../support/run/require-skulpt").requireSkulpt(false);
 
 const sources = {};
-const downloads = new WeakSet();
 const load = (name, handlers) => Sk.misceval.asyncToPromise(() => Sk.importModule(name, false, true), handlers);
 const suspend = Sk.misceval.promiseToSuspension;
 Sk.configure({
     __future__: Sk.python3,
-    shouldWaitForImport: (promise) => downloads.has(promise),
+    shouldWaitForImport: (suspension) => suspension.data.isFileRead === true,
     read(filename) {
         const source = sources[filename];
         if (source === undefined) {
@@ -33,9 +32,9 @@ async function testOverlappingReads() {
 }
 
 function download(source) {
-    const promise = Promise.resolve(source);
-    downloads.add(promise);
-    return suspend(promise);
+    const suspension = suspend(Promise.resolve(source));
+    suspension.data.isFileRead = true;
+    return suspension;
 }
 
 async function testDependencyDownloads() {
