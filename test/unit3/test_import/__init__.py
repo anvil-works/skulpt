@@ -59,6 +59,9 @@ class ImportTests(unittest.TestCase):
         self.assertIn('spam', errmsg)
         self.assertIn('partially initialized module', errmsg)
         self.assertIn('circular import', errmsg)
+        from .data import circular_imports
+        self.assertFalse(hasattr(circular_imports, "source"))
+        self.assertNotIn(circular_imports.__name__ + ".source", sys.modules)
 
     def test_circular_from_import(self):
         with self.assertRaises(ImportError) as cm:
@@ -82,6 +85,14 @@ class ImportTests(unittest.TestCase):
                 from test_import.data import blocked
         finally:
             del sys.modules[name]
+
+    def test_relative_child_is_published_only_after_execution(self):
+        from .data import circular_imports
+        from .data.circular_imports import publishing
+        self.assertIs(publishing.self_reference, publishing)
+        self.assertFalse(publishing.visible_during_import)
+        self.assertNotIn("circular import", publishing.parent_error)
+        self.assertIs(circular_imports.publishing, publishing)
 
     # def test_unwritable_module(self):
     #     self.addCleanup(unload, "test.test_import.data.unwritable")

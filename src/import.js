@@ -72,6 +72,11 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
+function removePartialModule(module, name) {
+    module.$initializing = false;
+    Sk.sysmodules.pop$item(name);
+}
+
 /**
  * @param {string} name name of module to import
  * @param {boolean=} dumpJS whether to output the generated js code
@@ -88,7 +93,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     var filename;
     var prev;
     var parentModName;
-    var parentModule;
+    var parentModule = relativeToPackage;
     var modNameSplit;
     var ret;
     var module;
@@ -148,11 +153,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 searchPath = parentModule.tp$getattr(Sk.builtin.str.$path);
             }
 
-            // otherwise:
-            // - create module object
-            // - add module object to sys.modules
-            // - compile source to (function(){...});
-            // - run module and set the module locals returned to the module __dict__
             module = new Sk.builtin.module();
 
             if (typeof suppliedPyBody === "string") {
@@ -257,13 +257,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             }
 
             const pyModName = new Sk.builtin.str(modname);
-            const pyAttrName = new Sk.builtin.str(name);
-
-            // Now we know this module exists, we can add it to the cache
-            Sk.sysmodules.mp$ass_subscript(pyModName, module);
-            if (relativeToPackage) {
-                relativeToPackage.tp$setattr(pyAttrName, module);
-            }
 
             modscope = Sk.global["eval"](finalcode);
             module.init$dict(pyModName, Sk.builtin.none.none$);
@@ -282,35 +275,18 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             if (co.filename && co.funcname !== "$builtinmodule") {
                 module["$d"]["__file__"] = new Sk.builtin.str(co.filename);
             }
-            const packageInitializing = relativeToPackage && relativeToPackage.$initializing;
-            const setInitializing = (v) => {
-                module.$initializing = v;
-                if (relativeToPackage && !packageInitializing) {
-                    relativeToPackage.$initializing = v;
-                }
-            };
-
-            setInitializing(true);
-            // our module might suspend so we need to wrap it in a suspendable try catch
-            // we can only setInitializing to false once the suspensions have completed
+            // As in importlib._load_unlocked, a cycle can find the module in
+            // sys.modules while its body runs. The parent only sees a finished child.
+            module.$initializing = true;
+            Sk.sysmodules.mp$ass_subscript(pyModName, module);
             return Sk.misceval.tryCatch(
-                () =>
-                    Sk.misceval.chain(modscope(module["$d"]), (rv) => {
-                        setInitializing(false);
-                        return rv;
-                    }),
-                (e) => {
-                    try {
-                        // don't cache a module if it raised an exception on load
-                        Sk.abstr.objectDelItem(Sk.sysmodules, pyModName);
-                    } catch {}
-                    if (relativeToPackage) {
-                        try {
-                            relativeToPackage.tp$setattr(pyAttrName, undefined);
-                        } catch {}
-                    }
-                    setInitializing(false);
-                    throw e;
+                () => Sk.misceval.chain(modscope(module["$d"]), (rv) => {
+                    module.$initializing = false;
+                    return rv;
+                }),
+                (error) => {
+                    removePartialModule(module, pyModName);
+                    throw error;
                 }
             );
         }, function (modlocs) {
@@ -345,18 +321,11 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
             }
 
-            if (topLevelModuleToReturn) {
-                // if we were a dotted name, then we want to return the top-most
-                // package. we store ourselves into our parent as an attribute
+            if (parentModule) {
+                // Publish relative and dotted imports at the same point.
                 parentModule.tp$setattr(new Sk.builtin.str(modNameSplit[modNameSplit.length - 1]), module);
-                //print("import returning parent module, modname", modname, "__name__", toReturn.tp$getattr("__name__").v);
-                return topLevelModuleToReturn;
             }
-
-
-            //print("name", name, "modname", modname, "returning leaf");
-            // otherwise we return the actual module that we just imported
-            return module;
+            return topLevelModuleToReturn || module;
         });
     });
 
