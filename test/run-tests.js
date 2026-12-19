@@ -162,6 +162,7 @@ function runRuntimeTests() {
 
 switch (process.argv[2] || "all") {
     case "all": {
+        run("test/stdlib_groups.js");
         const hasFallbacks = builtCoreHasFallbacks();
         if (hasFallbacks) {
             runJSBITests();
