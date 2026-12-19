@@ -9,7 +9,9 @@
  * Set various customizable parts of Skulpt.
  *
  * output: Replacable output redirection (called from print, etc.).
- * read: Replacable function to load modules with (called via import, etc.)
+ * read: Return source (or a suspension) for an import path. Return undefined
+ * for a missing path. To report a failed download of an existing file, throw
+ * a Python RuntimeError. Other exceptions historically signal a path miss.
  * sysargv: Setable to emulate arguments to the script. Should be an array of JS
  * strings.
  * syspath: Setable to emulate PYTHONPATH environment variable (for finding

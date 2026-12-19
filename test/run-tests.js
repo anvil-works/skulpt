@@ -170,6 +170,7 @@ switch (process.argv[2] || "all") {
         }
         printHeading("Suspension and script tests");
         run("test/generator_suspensions.js");
+        run("test/import_read_errors.js");
         run("test/testwrapper.js");
         printHeading("Python 2 unit tests");
         run("test/testunit.js");

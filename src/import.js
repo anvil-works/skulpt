@@ -23,7 +23,13 @@ Sk.importSearchPathForName = function (name, ext, searchPath) {
         return Sk.misceval.chain(
             Sk.misceval.tryCatch(function() {
                 return Sk.read(filename);
-            }, function(e) { /* Exceptions signal "not found" */ }),
+            }, function(e) {
+                // Read hooks traditionally throw for missing paths. A RuntimeError
+                // signals that the hook found the file but could not load it.
+                if (e instanceof Sk.builtin.RuntimeError) {
+                    throw e;
+                }
+            }),
             function(code) {
                 if (code !== undefined) {
                     // This will cause the iterFor() to return the specified value
