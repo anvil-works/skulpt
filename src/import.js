@@ -525,6 +525,9 @@ Sk.importStar = function (module, loc, global) {
             loc[i.v] = Sk.abstr.gattr(module, i);
         }
     } else {
+        if (!module.$d) {
+            throw new Sk.builtin.ImportError("from-import-* object has no __dict__ and no __all__");
+        }
         let props = Object["getOwnPropertyNames"](module["$d"]);
         for (let i in props) {
             if (props[i].charAt(0) != "_") {

@@ -104,6 +104,18 @@ class ImportTests(unittest.TestCase):
         from .data.dynamic_path import child
         self.assertEqual(child.value, 42)
 
+    def test_import_from_non_module(self):
+        # A module can replace its own entry in sys.modules.
+        name = "test_import.data.replacement"
+        sys.modules[name] = 42
+        try:
+            with self.assertRaises(ImportError):
+                from test_import.data.replacement import missing
+            with self.assertRaises(ImportError):
+                exec("from test_import.data.replacement import *")
+        finally:
+            del sys.modules[name]
+
     # def test_unwritable_module(self):
     #     self.addCleanup(unload, "test.test_import.data.unwritable")
     #     self.addCleanup(unload, "test.test_import.data.unwritable.x")
