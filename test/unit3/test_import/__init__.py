@@ -2,7 +2,7 @@ import sys
 import unittest
 
 
-class CircularImportTests(unittest.TestCase):
+class ImportTests(unittest.TestCase):
 
     """See the docstrings of the modules being imported for the purpose of the
     test."""
@@ -69,6 +69,19 @@ class CircularImportTests(unittest.TestCase):
         )
         self.assertIn(".circular_imports.from_cycle1'", str(cm.exception))
         self.assertIn("(most likely due to a circular import)", str(cm.exception))
+
+    def test_dotted_self_import_as_alias(self):
+        import test_import.data.circular_imports.self_alias as child
+        self.assertIs(child.self_reference, child)
+
+    def test_blocked_child_is_not_an_export(self):
+        name = "test_import.data.blocked"
+        sys.modules[name] = None
+        try:
+            with self.assertRaises(ImportError):
+                from test_import.data import blocked
+        finally:
+            del sys.modules[name]
 
     # def test_unwritable_module(self):
     #     self.addCleanup(unload, "test.test_import.data.unwritable")

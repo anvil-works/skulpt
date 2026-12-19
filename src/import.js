@@ -528,6 +528,25 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     });
 };
 
+Sk.importFrom = function (module, name) {
+    return Sk.misceval.chain(module.tp$getattr(name, true), (value) => {
+        if (value !== undefined) {
+            return value;
+        }
+        // Like CPython's _PyEval_ImportFrom, try sys.modules on any attribute
+        // miss. A cycle can reach an unpublished child, and a package can
+        // also delete the binding after the child finished loading.
+        const moduleName = module.$d && module.$d.__name__;
+        if (moduleName instanceof Sk.builtin.str) {
+            const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(moduleName.v + "." + name.v));
+            if (child !== undefined && child !== Sk.builtin.none.none$) {
+                return child;
+            }
+        }
+        throw new Sk.builtin.ImportError("cannot import name '" + name.v + "' from " + module.sk$attrError());
+    });
+};
+
 Sk.importStar = function (module, loc, global) {
     var __all__ = module.tp$getattr(new Sk.builtin.str("__all__"));
 
@@ -549,6 +568,7 @@ Sk.importStar = function (module, loc, global) {
     }
 };
 
+Sk.exportSymbol("Sk.importFrom", Sk.importFrom);
 Sk.exportSymbol("Sk.importMain", Sk.importMain);
 Sk.exportSymbol("Sk.importMainWithBody", Sk.importMainWithBody);
 Sk.exportSymbol("Sk.importBuiltinWithBody", Sk.importBuiltinWithBody);
