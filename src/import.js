@@ -74,20 +74,25 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
-// Only Skulpt knows when a promise waits on another importer. The host
-// identifies independent operations, such as its own source downloads.
-const waitingForModule = new WeakMap();
+// A module in sys.modules may still be running. Other importers can wait
+// for a download, but the module itself may need a callback from them to finish.
+//
+// Each waiting module stores the innermost suspension's data in $importWait.
+// The host identifies downloads. For waits created by waitForImport, Skulpt
+// maps that data to the module being imported. If B waits for A, then
+// waitTarget.get(B.$importWait) is A.
+const waitTarget = new WeakMap();
 
-// Enclosing imports share the innermost suspension's data. Track the
-// current wait until Python resumes and may start a different operation.
 function trackImportWait(module, result) {
     if (!(result instanceof Sk.misceval.Suspension)) {
         return result;
     }
     const data = result.data;
-    if (data && data.type === "Sk.promise" && (waitingForModule.has(data) || shouldWaitForImport(result))) {
+    if (data && data.type === "Sk.promise" && (waitTarget.has(data) || shouldWaitForImport(result))) {
         module.$importWait = data;
     }
+
+    // A module can start another download after any suspension, even a callback.
     const frame = new Sk.misceval.Suspension(undefined, result);
     frame.resume = () => {
         module.$importWait = undefined;
@@ -101,32 +106,33 @@ function trackImportWait(module, result) {
     return frame;
 }
 
-// A is downloading a file, B imports A, then A resumes and imports B.
-// Following B's wait back to A would keep both retrying a finished read.
-function wouldCycle(module) {
+// If A resumes and imports B while B waits for A, both would keep retrying
+// the finished download. Allow a partial import when B's waits lead back to
+// a module on the current stack. Two importers waiting for the same file
+// have no cycle unless their waits also lead back to each other.
+function wouldCreateWaitCycle(module) {
     while (module) {
         if (module.$resumingImport) {
             return true;
         }
-        const pending = module.$importWait;
-        module = waitingForModule.get(pending);
+        module = waitTarget.get(module.$importWait);
     }
     return false;
 }
 
 function waitForImport(module, name, topLevel) {
     const pending = module.$importWait;
-    if (!pending || wouldCycle(module)) {
+    if (!pending || wouldCreateWaitCycle(module)) {
         return topLevel || module;
     }
-    // The default Sk.promise handler resumes the original importer when
-    // the promise settles. Chaining one more promise reaction lets
-    // that importer update its state before we look again. Never wait for
-    // the whole module, which may itself need a callback from this caller.
+
+    // On success or failure, let the default Sk.promise handler resume the
+    // original importer first. One extra promise reaction puts our cache
+    // check after it has updated its wait or removed a failed module.
     const settled = pending.promise.then(() => {}, () => {});
     const wait = Sk.misceval.promiseToSuspension(settled);
-    // An importer waiting on this caller must be able to follow the same chain.
-    waitingForModule.set(wait.data, module);
+    waitTarget.set(wait.data, module);
+
     const modules = Sk.sysmodules; // importMain replaces the cache for a new program.
     return Sk.misceval.chain(wait, () => {
         const current = modules.quick$lookup(new Sk.builtin.str(name));
@@ -196,10 +202,10 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
         topLevelModuleToReturn = topLevelModuleToReturn_;
 
         const pyModName = new Sk.builtin.str(modname);
-        let prev = Sk.sysmodules.quick$lookup(pyModName);
-        if (prev !== undefined) {
+        let cachedModule = Sk.sysmodules.quick$lookup(pyModName);
+        if (cachedModule !== undefined) {
             // if we're a dotted module, return the top level, otherwise ourselves
-            return waitForImport(prev, modname, topLevelModuleToReturn);
+            return waitForImport(cachedModule, modname, topLevelModuleToReturn);
         }
         // not in sys.modules, continue
 
@@ -276,8 +282,8 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             var modscope;
 
             // Another caller may have started the module while we read its source.
-            prev = Sk.sysmodules.quick$lookup(pyModName);
-            if (prev !== undefined || !co) {
+            cachedModule = Sk.sysmodules.quick$lookup(pyModName);
+            if (cachedModule !== undefined || !co) {
                 return undefined;
             }
 
@@ -357,8 +363,8 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             );
         }, function (modlocs) {
             var i;
-            if (prev !== undefined) {
-                return waitForImport(prev, modname, topLevelModuleToReturn);
+            if (cachedModule !== undefined) {
+                return waitForImport(cachedModule, modname, topLevelModuleToReturn);
             }
             if (modlocs === undefined) {
                 if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {

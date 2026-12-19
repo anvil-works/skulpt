@@ -50,6 +50,18 @@ async function testDependencyDownloads() {
     assert.strictEqual(other.$d.Panel, panel.$d.Panel);
 }
 
+async function testSharedDependencyIsNotACycle() {
+    // toolbar and preferences both wait for config. When toolbar resumes first,
+    // it must wait for preferences to define Settings.
+    sources["./config.py"] = "import defaults\n";
+    sources["./defaults.py"] = () => download("value = 42\n");
+    sources["./toolbar.py"] = "import config\nfrom preferences import Settings\n";
+    sources["./preferences.py"] = "import config\nclass Settings: pass\n";
+
+    const [, toolbar, preferences] = await Promise.all([load("config"), load("toolbar"), load("preferences")]);
+    assert.strictEqual(toolbar.$d.Settings, preferences.$d.Settings);
+}
+
 async function testConcurrentCycle() {
     sources["./left.py"] = "import helper\nimport right\n";
     sources["./helper.py"] = () => download("value = 42\n");
@@ -102,6 +114,7 @@ async function run() {
     await testDependencyDownloads();
     await testCallbackAfterDownload();
     await testFailedDependency();
+    await testSharedDependencyIsNotACycle();
     await testConcurrentCycle();
     // Module __getattr__ may suspend and need not cache its result.
     Sk.builtins.resolve_export = new Sk.builtin.func((name) => suspend(Promise.resolve(name)));
