@@ -23,18 +23,17 @@ function $builtinmodule() {
     const _regex_chars = /([\\.^$*+?\(\){}\[\]|])/g;
     const _space_chars = /\s+/g;
 
-    let time_mod = Sk.importModule("time", false, true);
-    let dt_mod = Sk.importModule("datetime", false, true);
-    let locale_mod;
+    let time_mod, dt_mod, locale_mod;
 
+    // datetime imports time too. Finish loading time before starting datetime.
     const _set_up_dependencies = chainOrSuspend(
-        dt_mod,
-        (dt) => {
-            dt_mod = dt.$d;
-            return time_mod;
-        },
+        Sk.importModule("time", false, true),
         (tm) => {
             time_mod = tm.$d;
+            return Sk.importModule("datetime", false, true);
+        },
+        (dt) => {
+            dt_mod = dt.$d;
             return Sk.importModule("_locale", false, true);
         },
         (locale) => {
