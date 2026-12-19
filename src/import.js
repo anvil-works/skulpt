@@ -91,7 +91,6 @@ function removePartialModule(module, name) {
 Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, relativeToPackage, returnUndefinedOnTopLevelNotFound, canSuspend) {
     //dumpJS = true;
     var filename;
-    var prev;
     var parentModName;
     var parentModule = relativeToPackage;
     var modNameSplit;
@@ -129,8 +128,8 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     ret = Sk.misceval.chain(topLevelModuleToReturn, function(topLevelModuleToReturn_) {
         topLevelModuleToReturn = topLevelModuleToReturn_;
 
-        // if leaf is already in sys.modules, early out
-        prev = Sk.sysmodules.quick$lookup(new Sk.builtin.str(modname));
+        const pyModName = new Sk.builtin.str(modname);
+        let prev = Sk.sysmodules.quick$lookup(pyModName);
         if (prev !== undefined) {
             // if we're a dotted module, return the top level, otherwise ourselves
             return topLevelModuleToReturn || prev;
@@ -209,10 +208,11 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             var withLineNumbers;
             var modscope;
 
-            if (!co) {
+            // Another caller may have started the module while we read its source.
+            prev = Sk.sysmodules.quick$lookup(pyModName);
+            if (prev !== undefined || !co) {
                 return undefined;
             }
-
 
             module.$js = co.code; // todo; only in DEBUG?
             finalcode = co.code;
@@ -257,8 +257,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 finalcode += "\n" + co.funcname + ";";
             }
 
-            const pyModName = new Sk.builtin.str(modname);
-
             modscope = Sk.global["eval"](finalcode);
             module.init$dict(pyModName, Sk.builtin.none.none$);
 
@@ -292,6 +290,9 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             );
         }, function (modlocs) {
             var i;
+            if (prev !== undefined) {
+                return topLevelModuleToReturn || prev;
+            }
             if (modlocs === undefined) {
                 if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
                     return undefined;

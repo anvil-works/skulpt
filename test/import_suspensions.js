@@ -16,7 +16,22 @@ Sk.configure({
     },
 });
 
+async function testOverlappingReads() {
+    // Both callers miss the cache before the same source arrives.
+    const response = Promise.resolve("on_load()\nclass Settings: pass\n");
+    sources["./settings.py"] = () => suspend(response);
+    let runs = 0;
+    Sk.builtins.on_load = new Sk.builtin.func(() => {
+        runs++;
+        return Sk.builtin.none.none$;
+    });
+    const [first, second] = await Promise.all([load("settings"), load("settings")]);
+    assert.strictEqual(runs, 1);
+    assert.strictEqual(first.$d.Settings, second.$d.Settings);
+}
+
 async function run() {
+    await testOverlappingReads();
     // Module __getattr__ may suspend and need not cache its result.
     Sk.builtins.resolve_export = new Sk.builtin.func((name) => suspend(Promise.resolve(name)));
     sources["./exports.py"] = `
