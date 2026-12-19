@@ -44,6 +44,92 @@ def __getattr__(name):
     sources["generated/child.py"] = "value = 42\n";
     sources["./reader.py"] = "from dynamic import child\nvalue = child.value\n";
     assert.strictEqual((await load("reader")).$d.value.v, 42);
+
+    // Both readers start before shared.py arrives. A third arrives mid-initialisation.
+    let reads = 0;
+    let finish;
+    const paused = new Promise((started) => {
+        Sk.builtins.pause_import = new Sk.builtin.func(() => suspend(new Promise((resolve) => {
+            finish = () => resolve(Sk.builtin.none.none$);
+            started();
+        })));
+    });
+    sources["./pkg/__init__.py"] = "__all__ = ['shared']\n";
+    sources["./pkg/shared.py"] = () => {
+        reads++;
+        return suspend(Promise.resolve("pause_import()\nclass Marker: pass\n"));
+    };
+    for (const caller of ["first", "second", "third"]) {
+        sources["./pkg/" + caller + ".py"] = "from . import shared\nmarker = shared.Marker\n";
+    }
+    const first = load("pkg.first");
+    const second = load("pkg.second");
+    await paused;
+    const third = load("pkg.third");
+    // A wildcard reader must wait for the same relative import as a named one.
+    sources["./pkg/star.py"] = "from . import *\nmarker = shared.Marker\n";
+    const star = load("pkg.star");
+    finish();
+    const [pkg] = await Promise.all([first, second, third, star]);
+    assert.strictEqual(reads, 1);
+    for (const caller of [pkg.$d.first, pkg.$d.second, pkg.$d.third, pkg.$d.star]) {
+        assert.strictEqual(caller.$d.shared, pkg.$d.shared);
+        assert.strictEqual(caller.$d.marker, pkg.$d.shared.$d.Marker);
+    }
+
+    // In a circular import, b can read a.x before the package exposes a.
+    sources["./cycle/__init__.py"] = "";
+    sources["./cycle/a.py"] = () => suspend(Promise.resolve("x = 1\nfrom . import b\n"));
+    sources["./cycle/b.py"] = () => suspend(Promise.resolve("from . import a\ny = a.x\n"));
+    const cycle = await load("cycle.a");
+    assert.strictEqual(cycle.$d.b.$d.y.v, 1);
+
+    // Two suspended imports can form a cycle even when started independently.
+    sources["./left.py"] = () => suspend(Promise.resolve("import right\n"));
+    sources["./right.py"] = () => suspend(Promise.resolve("import left\n"));
+    const [left, right] = await Promise.all([load("left"), load("right")]);
+    assert.strictEqual(left.$d.right, right);
+    assert.strictEqual(right.$d.left, left);
+
+    // Both callers see an exception raised by the module body. A retry
+    // must start a fresh import.
+    sources["./broken.py"] = () => suspend(Promise.resolve("raise ValueError('broken module')\n"));
+    const failure = (error) => error instanceof Sk.builtin.ValueError && /broken module/.test(String(error));
+    await Promise.all([assert.rejects(load("broken"), failure), assert.rejects(load("broken"), failure)]);
+    // A synchronous reader cannot wait. Its abandoned suspension must not
+    // cause an unhandled rejection when the original import fails.
+    const broken = load("broken");
+    assert.throws(() => Sk.importModule("broken", false, false), Sk.builtin.SuspensionError);
+    await assert.rejects(broken, failure);
+    sources["./broken.py"] = "value = 42\n";
+    assert.strictEqual((await load("broken")).$d.value.v, 42);
+
+    // A synchronous builtin can start a chain of suspendable imports.
+    // Retrying must execute both partial modules and read the child again.
+    sources["./outer.js"] = `
+function $builtinmodule() {
+    return Sk.misceval.chain(Sk.importModule("middle", false, true), (middle) => ({ value: middle.$d.value }));
+}
+`;
+    sources["./middle.py"] = "from broken_child import value\n";
+    sources["./broken_child.py"] = () => suspend(Promise.reject(new Error("Read abandoned")));
+    assert.throws(() => Sk.importModule("outer", false, false), Sk.builtin.SuspensionError);
+    sources["./broken_child.py"] = "value = 42\n";
+    assert.strictEqual((await load("outer")).$d.value.v, 42);
+
+    // A host interrupt can abandon the owner before it resumes.
+    sources["./interrupted.py"] = "interrupt_here()\n";
+    Sk.builtins.interrupt_here = new Sk.builtin.func(() =>
+        new Sk.misceval.Suspension(undefined, undefined, { type: "host.pause" })
+    );
+    const interrupted = new Error("Interrupted");
+    const owner = Sk.misceval.asyncToPromise(() => Sk.importModule("interrupted", false, true), {
+        "host.pause": () => Promise.reject(interrupted),
+    });
+    const wasInterrupted = (error) => error === interrupted;
+    await Promise.all([assert.rejects(owner, wasInterrupted), assert.rejects(load("interrupted"), wasInterrupted)]);
+    sources["./interrupted.py"] = "value = 42\n";
+    assert.strictEqual((await load("interrupted")).$d.value.v, 42);
 }
 
 const timeout = setTimeout(() => assert.fail("Imports did not finish"), 5000);
