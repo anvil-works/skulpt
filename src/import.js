@@ -390,6 +390,29 @@ Sk.importBuiltinWithBody = function (name, dumpJS, body, canSuspend) {
     return Sk.importModuleInternal_(name, dumpJS, "__builtin__."+name, body, undefined, false, canSuspend);
 };
 
+// Like importlib._handle_fromlist, try to load missing package attributes
+// as child modules, including the names listed in __all__ for a star import.
+function loadFromList(pkg, fromlist) {
+    function loadChild(name) {
+        return Sk.misceval.chain(pkg.tp$getattr(name, true), (attr) => {
+            if (attr === undefined) {
+                return Sk.importModuleInternal_(name.v, undefined, undefined, undefined, pkg, true, true);
+            }
+        });
+    }
+
+    return Sk.misceval.iterArray(fromlist, (name) => {
+        if (name !== "*") {
+            return loadChild(new Sk.builtin.str(name));
+        }
+        return Sk.misceval.chain(pkg.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+            if (names) {
+                return Sk.misceval.iterFor(Sk.abstr.iter(names), loadChild);
+            }
+        });
+    });
+}
+
 Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     //print("Importing: ", JSON.stringify(name), JSON.stringify(fromlist), level);
     //if (name == "") { debugger; }
@@ -430,9 +453,6 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         throw new Sk.builtin.ImportError("Attempted relative import in non-package");
     }
 
-    var dottedName = name.split(".");
-    var firstDottedName = dottedName[0];
-
     return Sk.misceval.chain(undefined, function() {
         // Attempt local load first (and just fall through to global
         // case if level == -1 and we fail to load the top-level package)
@@ -455,40 +475,19 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
             return ret;
         }
     }, function(ret) {
-        // We might also have to load modules named by the fromlist.
-        // If there is no fromlist, we have reached the end of the lookup, return
-        if (!fromlist || fromlist.length === 0) {
+        if (!fromlist || !fromlist.length) {
             return ret;
-        } else {
-            // try to load from-names as modules from the file system
-            // if they are not present on the module itself
-            const chainedImports = [null];
-
-            const leafModule = Sk.sysmodules.mp$subscript(
-                new Sk.builtin.str((relativeToPackageName || "") +
-                    ((relativeToPackageName && name) ? "." : "") +
-                    name));
-
-            for (let i = 0; i < fromlist.length; i++) {
-                const fromName = fromlist[i];
-
-                // "ret" is the module we're importing from
-                // Only import from file system if we have not found the fromName in the current module
-                if (fromName !== "*" && leafModule.tp$getattr(new Sk.builtin.str(fromName)) === undefined) {
-                    chainedImports.push(() =>
-                        Sk.importModuleInternal_(fromName, undefined, undefined, undefined, leafModule, true, true)
-                    );
-                }
-            }
-
-            return Sk.misceval.chain(...chainedImports, function() {
-                // if there's a fromlist we want to return the leaf module
-                // (ret), not the toplevel namespace
-                Sk.asserts.assert(leafModule);
-                return leafModule;
-            });
         }
-
+        // With a fromlist the caller needs the leaf rather than the top-level package.
+        const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
+        const leaf = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
+        // Like CPython, let module __getattr__ supply a package's __path__.
+        return Sk.misceval.chain(leaf.tp$getattr(Sk.builtin.str.$path, true), (path) => {
+            if (path === undefined) {
+                return leaf;
+            }
+            return Sk.misceval.chain(loadFromList(leaf, fromlist), () => leaf);
+        });
     }, function(ret) {
         if (saveSk !== Sk.globals) {
             Sk.globals = saveSk;
@@ -520,8 +519,6 @@ Sk.importStar = function (module, loc, global) {
     var __all__ = module.tp$getattr(new Sk.builtin.str("__all__"));
 
     if (__all__) {
-        // TODO this does not support naming *modules* in __all__,
-        // only variables
         for(let it = Sk.abstr.iter(__all__), i = it.tp$iternext();
             i !== undefined; i = it.tp$iternext()) {
 

@@ -94,6 +94,16 @@ class ImportTests(unittest.TestCase):
         self.assertNotIn("circular import", publishing.parent_error)
         self.assertIs(circular_imports.publishing, publishing)
 
+    def test_star_import_loads_child_named_in_all(self):
+        from .data import star_reader
+        from .data.star import child
+        self.assertIs(star_reader.child, child)
+        self.assertEqual(child.value, 42)
+
+    def test_package_path_from_getattr(self):
+        from .data.dynamic_path import child
+        self.assertEqual(child.value, 42)
+
     # def test_unwritable_module(self):
     #     self.addCleanup(unload, "test.test_import.data.unwritable")
     #     self.addCleanup(unload, "test.test_import.data.unwritable.x")
