@@ -8,6 +8,18 @@
  */
 Sk.misceval = {};
 
+// A host callback may start while a module body is running. Imports in the
+// callback are independent, even if JS invokes it before returning to Python.
+Sk.misceval.$independentCall = function (fn, ...args) {
+    const previous = Sk.misceval.$currentImport;
+    Sk.misceval.$currentImport = null;
+    try {
+        return fn(...args);
+    } finally {
+        Sk.misceval.$currentImport = previous;
+    }
+};
+
 /** @typedef {Sk.builtin.object}*/ var pyObject;
 
 /*
@@ -16,6 +28,7 @@ Sk.misceval = {};
    data: <copied down from innermost level>,
    optional: <if true, can be resumed immediately (eg debug stops)>,
    child: <Suspension, or null if we are the innermost level>,
+   $onDiscard: <optional cleanup if the caller cannot resume this frame>,
    $blk: <>, $loc: <>, $gbl: <>, $exc: <>, $err: <>, [$cell: <>],
   }
 */
@@ -46,9 +59,23 @@ Sk.misceval.Suspension = function Suspension(resume, child, data) {
 };
 Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 
+// A synchronous caller or a host interrupt can abandon an entire import stack.
+function discardSuspension(susp, error) {
+    // This caller cannot observe a later rejection. Other callers waiting
+    // on the same promise still receive the original error.
+    if (susp.data && susp.data.type === SUSP_PROMISE) {
+        Promise.resolve(susp.data.promise).catch(() => {});
+    }
+    for (let frame = susp; frame; frame = frame.child) {
+        if (frame.$onDiscard) {
+            frame.$onDiscard(error);
+        }
+    }
+}
+
 /**
  * @description
- * Well this seems pretty obvious by the name what it should do..
+ * Resume optional suspensions synchronously. Discard a blocking stack before throwing.
  *
  * @param {Sk.misceval.Suspension} susp
  * @param {string=} message
@@ -57,6 +84,7 @@ Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
     while (susp instanceof Sk.misceval.Suspension) {
         if (!susp.optional) {
             const err = new Sk.builtin.SuspensionError(message || "Cannot call a function that blocks or suspends here");
+            discardSuspension(susp, err);
             let prev_susp = susp;
             const tb = [];
             while (prev_susp != null) {
@@ -925,6 +953,10 @@ const SUSP_YIELD = "Sk.yield";
  */
 Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
     return new Promise(function (resolve, reject) {
+        return Sk.misceval.$independentCall(drive, resolve, reject);
+    });
+
+    function drive(resolve, reject) {
         try {
             var r = suspendablefn();
 
@@ -963,9 +995,19 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                         }
 
                         if (handler) {
-                            var handlerPromise = handler(r);
+                            // A host can interrupt execution without resuming r.
+                            let handlerPromise;
+                            try {
+                                handlerPromise = handler(r);
+                            } catch (error) {
+                                discardSuspension(r, error);
+                                throw error;
+                            }
                             if (handlerPromise) {
-                                handlerPromise.then(handleResponse, reject);
+                                handlerPromise.then(handleResponse, (error) => {
+                                    discardSuspension(r, error);
+                                    reject(error);
+                                });
                                 return;
                             }
                         }
@@ -988,8 +1030,8 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                             // resumed immediately, and we go around the loop again.
                             r = r.resume();
                         } else {
-                            // Unhandled, non-optional suspension.
-                            throw new Sk.builtin.SuspensionError("Unhandled non-optional suspension of type '" + r.data["type"] + "'");
+                            // A missing host handler also abandons the stack.
+                            Sk.misceval.retryOptionalSuspensionOrThrow(r, "Unhandled non-optional suspension of type '" + type + "'");
                         }
                     }
 
@@ -1001,7 +1043,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
         } catch (e) {
             reject(e);
         }
-    });
+    }
 };
 Sk.exportSymbol("Sk.misceval.asyncToPromise", Sk.misceval.asyncToPromise);
 

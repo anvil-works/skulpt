@@ -72,9 +72,138 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
-function removePartialModule(module, name) {
-    module.$initializing = false;
-    Sk.sysmodules.pop$item(name);
+// Each Python importer appends its own frames while unwinding. Snapshot
+// the dependency's traceback before the first caller can extend it.
+function copyImportError(error) {
+    if (!(error instanceof Sk.builtin.BaseException)) {
+        return error;
+    }
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(error)), error);
+    copy.traceback = error.traceback.slice();
+    return copy;
+}
+
+// Each executing module can be blocked on one other import. A cycle
+// closes only when that chain reaches the module making this request.
+// A host promise can hide a dependency outside the importer.
+function wouldCycle(caller, target) {
+    for (let dep = target; dep; dep = dep.waitingFor) {
+        if (dep === caller) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Register before reading or running the body. Even a synchronous module
+// can start a callback that imports it before its exports are ready.
+class PendingImport {
+    static get(modules, name) {
+        return modules.$pendingImports && modules.$pendingImports.get(name);
+    }
+
+    constructor(modules, name, module) {
+        this.waitingFor = null;
+        // Starting a new program replaces sys.modules. Only clean up
+        // the dictionary that this import started in.
+        this.modules = modules;
+        this.name = name;
+        this.module = module;
+        if (!modules.$pendingImports) {
+            modules.$pendingImports = new Map();
+        }
+        modules.$pendingImports.set(name, this);
+    }
+
+    wait() {
+        const caller = Sk.misceval.$currentImport;
+        if (wouldCycle(caller, this)) {
+            // Recursive imports may see the partial module in sys.modules.
+            const partial = this.modules.quick$lookup(new Sk.builtin.str(this.name));
+            if (partial === undefined) {
+                throw new Sk.builtin.ImportError("Circular import before loading " + this.name);
+            }
+            return partial;
+        }
+        if (!this.completion) {
+            this.completion = new Promise((resolve, reject) => {
+                this.resolve = resolve;
+                this.reject = reject;
+            });
+        }
+        const waiter = Sk.misceval.promiseToSuspension(this.completion);
+        // The caller may be suspended on a chain of nested imports. Suspension
+        // wrappers forward data to run(), so each sees the same actual wait.
+        waiter.data.$waitingFor = this;
+        const resume = waiter.resume;
+        waiter.resume = () => {
+            try {
+                return resume();
+            } catch (error) {
+                throw copyImportError(error);
+            }
+        };
+        return waiter;
+    }
+
+    release() {
+        this.modules.$pendingImports.delete(this.name);
+        // The import is complete even if its waiters have yet to resume.
+        this.waitingFor = null;
+    }
+
+    fail(error) {
+        this.release();
+        const name = new Sk.builtin.str(this.name);
+        if (this.module.$initializing && this.modules.quick$lookup(name) === this.module) {
+            this.modules.pop$item(name);
+        }
+        this.module.$initializing = false;
+        if (this.reject) {
+            this.reject(copyImportError(error));
+        }
+    }
+
+    run(step) {
+        // While a child import runs, its parent is waiting for it. When
+        // control returns, keep only waits on other unfinished imports.
+        const parent = Sk.misceval.$currentImport;
+        if (parent) {
+            parent.waitingFor = this;
+        }
+        Sk.misceval.$currentImport = this;
+        this.waitingFor = null;
+        try {
+            const result = step();
+            if (result instanceof Sk.misceval.Suspension) {
+                this.waitingFor = result.data && result.data.$waitingFor;
+                const frame = new Sk.misceval.Suspension(undefined, result);
+                frame.$onDiscard = (error) => this.fail(error);
+                frame.resume = () => {
+                    // run() now owns cleanup, even if a handler rejects
+                    // because resume() threw.
+                    frame.$onDiscard = undefined;
+                    return this.run(() => result.resume());
+                };
+                return frame;
+            }
+            this.release();
+            if (this.resolve) {
+                this.resolve(result);
+            }
+            return result;
+        } catch (error) {
+            this.fail(error);
+            throw error;
+        } finally {
+            Sk.misceval.$currentImport = parent;
+            if (parent) {
+                // On suspension the parent reads the actual wait from
+                // result.data.$waitingFor as its own run() unwinds.
+                parent.waitingFor = null;
+            }
+        }
+    }
 }
 
 /**
@@ -91,7 +220,6 @@ function removePartialModule(module, name) {
 Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, relativeToPackage, returnUndefinedOnTopLevelNotFound, canSuspend) {
     //dumpJS = true;
     var filename;
-    var prev;
     var parentModName;
     var parentModule = relativeToPackage;
     var modNameSplit;
@@ -129,29 +257,33 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     ret = Sk.misceval.chain(topLevelModuleToReturn, function(topLevelModuleToReturn_) {
         topLevelModuleToReturn = topLevelModuleToReturn_;
 
-        // if leaf is already in sys.modules, early out
-        prev = Sk.sysmodules.quick$lookup(new Sk.builtin.str(modname));
-        if (prev !== undefined) {
-            // if we're a dotted module, return the top level, otherwise ourselves
-            return topLevelModuleToReturn || prev;
+        const modules = Sk.sysmodules;
+        const pending = PendingImport.get(modules, modname);
+        if (pending) {
+            return pending.wait();
         }
-        // not in sys.modules, continue
 
-        return Sk.misceval.chain(undefined, function() {
+        // if leaf is already in sys.modules, early out
+        const prev = modules.quick$lookup(new Sk.builtin.str(modname));
+        if (prev !== undefined) {
+            return prev;
+        }
+
+        module = new Sk.builtin.module();
+        const loading = new PendingImport(modules, modname, module);
+        return loading.run(() => Sk.misceval.chain(undefined, function() {
             var codeAndPath, co, googClosure;
             var searchFileName = name;
             var result;
 
-            // If we're inside a package, look search using its __path__
+            // Search for the last component inside its parent package.
             if (modNameSplit.length > 1) {
                 if (!topLevelModuleToReturn) {
                     return undefined;
                 }
-                parentModule = Sk.sysmodules.mp$subscript(new Sk.builtin.str(absolutePackagePrefix + parentModName));
+                parentModule = modules.mp$subscript(new Sk.builtin.str(absolutePackagePrefix + parentModName));
                 searchFileName = modNameSplit[modNameSplit.length-1];
             }
-
-            module = new Sk.builtin.module();
 
             if (typeof suppliedPyBody === "string") {
                 filename = name + ".py";
@@ -279,25 +411,15 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             // As in importlib._load_unlocked, a cycle can find the module in
             // sys.modules while its body runs. The parent only sees a finished child.
             module.$initializing = true;
-            Sk.sysmodules.mp$ass_subscript(pyModName, module);
-            return Sk.misceval.tryCatch(
-                () => Sk.misceval.chain(modscope(module["$d"]), (rv) => {
-                    module.$initializing = false;
-                    return rv;
-                }),
-                (error) => {
-                    removePartialModule(module, pyModName);
-                    throw error;
-                }
-            );
+            modules.mp$ass_subscript(pyModName, module);
+            return Sk.misceval.chain(modscope(module["$d"]), (rv) => {
+                module.$initializing = false;
+                return rv;
+            });
         }, function (modlocs) {
             var i;
             if (modlocs === undefined) {
-                if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
-                    return undefined;
-                } else {
-                    throw new Sk.builtin.ModuleNotFoundError("No module named " + Sk.misceval.objectRepr(new Sk.builtin.str(name)));
-                }
+                return undefined;
             }
 
             // Some builtin modules replace their globals entirely.
@@ -326,8 +448,17 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 // Publish relative and dotted imports at the same point.
                 parentModule.tp$setattr(new Sk.builtin.str(modNameSplit[modNameSplit.length - 1]), module);
             }
-            return topLevelModuleToReturn || module;
-        });
+            return module;
+        }));
+    }, function(leaf) {
+        // Missing-module handling and the return value depend on this caller.
+        if (leaf === undefined) {
+            if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
+                return undefined;
+            }
+            throw new Sk.builtin.ModuleNotFoundError("No module named " + Sk.misceval.objectRepr(new Sk.builtin.str(name)));
+        }
+        return topLevelModuleToReturn || leaf;
     });
 
     return canSuspend ? ret : Sk.misceval.retryOptionalSuspensionOrThrow(ret);
@@ -460,7 +591,8 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         if (level !== 0 && relativeToPackage !== undefined) {
             if (name === "") {
                 // "from .. import ..."
-                return relativeToPackage;
+                const pending = PendingImport.get(Sk.sysmodules, relativeToPackageName);
+                return pending ? pending.wait() : relativeToPackage;
             } else {
                 return Sk.importModuleInternal_(name, undefined, relativeToPackageName + "." + name, undefined, relativeToPackage, level==-1, true);
             }
