@@ -162,7 +162,11 @@ function runRuntimeTests() {
 
 switch (process.argv[2] || "all") {
     case "all": {
-        run("test/stdlib_groups.js");
+        // Check the production core so a missing catalogue fails the test.
+        // Development builds have a flat stdlib.
+        if (fs.existsSync("dist/skulpt.min.js")) {
+            run("test/stdlib_groups.js");
+        }
         const hasFallbacks = builtCoreHasFallbacks();
         if (hasFallbacks) {
             runJSBITests();

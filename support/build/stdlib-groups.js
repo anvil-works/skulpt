@@ -1,6 +1,7 @@
-// Imports performed while initialising a module. Imports inside functions (e.g.
-// collections in typing.NamedTuple) can still use the normal lazy loader.
-const imports = {
+// The stdlib mixes Python and JavaScript modules, so scanning Python import
+// statements would miss dependencies. List only imports made during module
+// initialisation. For example, typing.NamedTuple can fetch collections later.
+const importsAtStartup = {
     antigravity: ["webbrowser"],
     calendar: ["itertools"],
     collections: ["keyword", "itertools", "operator"],
@@ -21,38 +22,47 @@ const imports = {
     "unittest.loader": ["functools", "unittest.suite"],
 };
 
-// Resolve each import against the files actually shipped in this build.
-// The synchronous core is already present on every page.
+function filesForImport(name, paths, imports) {
+    // Iterating a Set also visits entries added in the loop. A shared dependency
+    // or a cycle adds each module only once.
+    const required = new Set([name]);
+    for (const moduleName of required) {
+        for (const child of imports[moduleName] || []) {
+            required.add(child);
+        }
+    }
+    return [...required].map(moduleName => paths.get(moduleName)).sort();
+}
+
+// The Anvil IDE uses direct module names to explain why an import is needed.
+// The runner uses the corresponding file paths to send the whole group at once.
+// The caller supplies just the numbered chunks. Core files are already present.
 module.exports = function stdlibGroups(files) {
     const paths = new Map();
     for (const [path, source] of Object.entries(files)) {
         if (source.startsWith("import _sk_fail")) {
-            continue;
+            continue; // Stub for an unimplemented module.
         }
         const name = path.replace(/^src\/(lib|builtin)\//, "").replace(/(\/__init__)?\.(py|js)$/, "").replace(/\//g, ".");
         paths.set(name, path);
     }
-    // Keep direct edges for explanations as well as the flattened download groups.
-    const direct = {};
+
+    const imports = {};
     for (const name of paths.keys()) {
-        const children = new Set(imports[name] || []);
+        const children = new Set(importsAtStartup[name] || []);
+        // Importing a submodule also executes its parent package.
         if (name.includes(".")) {
             children.add(name.slice(0, name.lastIndexOf(".")));
         }
         const available = [...children].filter(child => paths.has(child));
         if (available.length) {
-            direct[name] = available;
+            imports[name] = available;
         }
     }
+
     const groups = {};
     for (const name of paths.keys()) {
-        const required = new Set([name]);
-        for (const dep of required) {
-            for (const child of direct[dep] || []) {
-                required.add(child);
-            }
-        }
-        groups[name] = [...required].map(dep => paths.get(dep)).filter(Boolean).sort();
+        groups[name] = filesForImport(name, paths, imports);
     }
-    return { groups, imports: direct };
+    return { groups, imports };
 };
