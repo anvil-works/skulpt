@@ -1,4 +1,5 @@
 const assert = require("assert");
+const fs = require("fs");
 require("../support/run/require-skulpt").requireSkulpt(false);
 
 const sources = {};
@@ -33,6 +34,20 @@ def __getattr__(name):
     const wildcard = await load("wildcard");
     assert.strictEqual(wildcard.$d.first.v, "first");
     assert.strictEqual(wildcard.$d.second.v, "second");
+
+    // A cold _strptime import must drive the suspended time import to completion.
+    for (const name of ["_strptime", "datetime", "_locale"]) {
+        const path = "src/lib/" + name + ".js";
+        sources[path] = fs.readFileSync(path, "utf8");
+    }
+    let timeReads = 0;
+    sources["src/lib/time.js"] = () => {
+        timeReads++;
+        return suspend(Promise.resolve(fs.readFileSync("src/lib/time.js", "utf8")));
+    };
+    await load("_strptime");
+    assert((await load("time")).$d.strftime);
+    assert.strictEqual(timeReads, 1);
 
     // Looking up the parent package's search path can itself suspend.
     sources["./dynamic.py"] = `
