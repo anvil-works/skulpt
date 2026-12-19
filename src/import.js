@@ -584,7 +584,9 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         // With a fromlist the caller needs the leaf rather than the top-level package.
         const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
         const leaf = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
-        if (leaf.$d.__path__ === undefined) {
+        // Check the module dictionary directly to avoid calling __getattr__.
+        // A replacement in sys.modules may have no module dictionary.
+        if (!leaf.$d || leaf.$d.__path__ === undefined) {
             return leaf;
         }
         return Sk.misceval.chain(loadFromList(leaf, fromlist), () => leaf);
@@ -604,7 +606,7 @@ Sk.importFrom = function (module, name) {
         // Like CPython's _PyEval_ImportFrom, try sys.modules on any attribute
         // miss. A cycle can reach an unpublished child, and a package can
         // also delete the binding after the child finished loading.
-        const moduleName = module.$d.__name__;
+        const moduleName = module.$d && module.$d.__name__;
         if (moduleName instanceof Sk.builtin.str) {
             const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(moduleName.v + "." + name.v));
             if (child !== undefined) {
@@ -623,6 +625,9 @@ Sk.importStar = function (module, loc, global) {
                     loc[name.v] = value;
                 })
             );
+        }
+        if (!module.$d) {
+            throw new Sk.builtin.ImportError("from-import-* object has no __dict__ and no __all__");
         }
         for (const name of Object.getOwnPropertyNames(module["$d"])) {
             if (!name.startsWith("_")) {
