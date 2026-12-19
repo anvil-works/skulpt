@@ -72,6 +72,67 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
+// The innermost suspension shares its data with every enclosing import.
+// Track only file reads and other importers waiting on those reads.
+function trackSourceDownload(module, result) {
+    if (!(result instanceof Sk.misceval.Suspension)) {
+        return result;
+    }
+    const data = result.data;
+    if (data && (data.sourceDownload || data.$waitingForModule)) {
+        module.$sourceDownload = data;
+    }
+    const frame = new Sk.misceval.Suspension(undefined, result);
+    frame.resume = () => {
+        module.$sourceDownload = undefined;
+        module.$resumingImport = true;
+        try {
+            return trackSourceDownload(module, result.resume());
+        } finally {
+            module.$resumingImport = false;
+        }
+    };
+    return frame;
+}
+
+// A is downloading a file, B imports A, then A resumes and imports B.
+// Following B's wait back to A would keep both retrying a finished read.
+function wouldCycle(module) {
+    while (module) {
+        if (module.$resumingImport) {
+            return true;
+        }
+        const download = module.$sourceDownload;
+        module = download && download.$waitingForModule;
+    }
+    return false;
+}
+
+function waitForSourceDownload(module, name, topLevel) {
+    const download = module.$sourceDownload;
+    if (!download || wouldCycle(module)) {
+        return topLevel || module;
+    }
+    // The default Sk.promise handler resumes the original importer when
+    // the file arrives or fails. Chaining one more promise reaction lets
+    // that importer update its state before we look again. Never wait for
+    // the whole module, which may itself need a callback from this caller.
+    const settled = download.promise.then(() => {}, () => {});
+    const wait = Sk.misceval.promiseToSuspension(settled);
+    // An importer waiting on this caller must be able to follow the same chain.
+    wait.data.$waitingForModule = module;
+    const modules = Sk.sysmodules; // importMain replaces the cache for a new program.
+    return Sk.misceval.chain(wait, () => {
+        const current = modules.quick$lookup(new Sk.builtin.str(name));
+        // A failed import may have removed the entry. An abandoned stack
+        // may still point at the same download even though it has settled.
+        if (current === undefined || current.$sourceDownload === download) {
+            throw new Sk.builtin.ImportError("Import did not complete: " + name);
+        }
+        return waitForSourceDownload(current, name, topLevel);
+    });
+}
+
 function removePartialModule(module, name) {
     module.$initializing = false;
     Sk.sysmodules.pop$item(name);
@@ -132,7 +193,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
         let prev = Sk.sysmodules.quick$lookup(pyModName);
         if (prev !== undefined) {
             // if we're a dotted module, return the top level, otherwise ourselves
-            return topLevelModuleToReturn || prev;
+            return waitForSourceDownload(prev, modname, topLevelModuleToReturn);
         }
         // not in sys.modules, continue
 
@@ -279,7 +340,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             module.$initializing = true;
             Sk.sysmodules.mp$ass_subscript(pyModName, module);
             return Sk.misceval.tryCatch(
-                () => Sk.misceval.chain(modscope(module["$d"]), (rv) => {
+                () => Sk.misceval.chain(trackSourceDownload(module, modscope(module["$d"])), (rv) => {
                     module.$initializing = false;
                     return rv;
                 }),
@@ -291,7 +352,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
         }, function (modlocs) {
             var i;
             if (prev !== undefined) {
-                return topLevelModuleToReturn || prev;
+                return waitForSourceDownload(prev, modname, topLevelModuleToReturn);
             }
             if (modlocs === undefined) {
                 if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
@@ -461,7 +522,7 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
         if (level !== 0 && relativeToPackage !== undefined) {
             if (name === "") {
                 // "from .. import ..."
-                return relativeToPackage;
+                return waitForSourceDownload(relativeToPackage, relativeToPackageName);
             } else {
                 return Sk.importModuleInternal_(name, undefined, relativeToPackageName + "." + name, undefined, relativeToPackage, level==-1, true);
             }

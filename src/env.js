@@ -10,6 +10,10 @@
  *
  * output: Replacable output redirection (called from print, etc.).
  * read: Replacable function to load modules with (called via import, etc.)
+ * For a source download that can finish independently of Python, set
+ * suspension.data.sourceDownload = true on the result of promiseToSuspension.
+ * Other importers can then wait for the file. Never mark a promise that
+ * may need a Python callback to complete.
  * sysargv: Setable to emulate arguments to the script. Should be an array of JS
  * strings.
  * syspath: Setable to emulate PYTHONPATH environment variable (for finding
