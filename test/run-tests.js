@@ -71,6 +71,7 @@ switch (process.argv[2] || "all") {
     case "all":
         runJSBITests();
         run("test/generator_suspensions.js");
+        run("test/import_suspensions.js");
         run("test/testwrapper.js");
         run("test/testunit.js");
         run("test/testunit.js", "--python3");

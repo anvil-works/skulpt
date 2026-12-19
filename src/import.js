@@ -23,7 +23,13 @@ Sk.importSearchPathForName = function (name, ext, searchPath) {
         return Sk.misceval.chain(
             Sk.misceval.tryCatch(function() {
                 return Sk.read(filename);
-            }, function(e) { /* Exceptions signal "not found" */ }),
+            }, function(e) {
+                // Read hooks traditionally throw for missing paths. A RuntimeError
+                // signals that the hook found the file but could not load it.
+                if (e instanceof Sk.builtin.RuntimeError) {
+                    throw e;
+                }
+            }),
             function(code) {
                 if (code !== undefined) {
                     // This will cause the iterFor() to return the specified value
@@ -72,6 +78,81 @@ Sk.importSetUpPath = function (canSuspend) {
     }
 };
 
+// Only the original caller may resume the import. Other callers wait for
+// the leaf module, even when the original caller requested a dotted name.
+class SuspendedImport {
+    constructor(name) {
+        // Starting a new program replaces sys.modules and its pending imports.
+        if (!Sk.sysmodules.$pendingImports) {
+            Sk.sysmodules.$pendingImports = new Map();
+        }
+        this.imports = Sk.sysmodules.$pendingImports;
+        this.name = name;
+        this.imports.set(name, this);
+    }
+
+    static get(name) {
+        const imports = Sk.sysmodules.$pendingImports;
+        return imports && imports.get(name);
+    }
+
+    wouldCycle() {
+        // An import being resumed is on our call stack. A separate importer
+        // may itself be waiting on that stack.
+        for (let dep = this; dep; dep = dep.waitingFor) {
+            if (dep.resuming) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    wait() {
+        if (this.wouldCycle()) {
+            // Fall through to the partially initialised module in sys.modules.
+            return;
+        }
+        if (!this.completion) {
+            this.completion = new Promise((resolve, reject) => {
+                this.resolve = resolve;
+                this.reject = reject;
+            });
+        }
+        const waiter = Sk.misceval.promiseToSuspension(this.completion);
+        // Suspension forwards child.data up the stack to the importing module's follow().
+        waiter.data.$waitingFor = this;
+        return waiter;
+    }
+
+    follow(child) {
+        this.waitingFor = child.data && child.data.$waitingFor;
+        const suspension = new Sk.misceval.Suspension(undefined, child);
+        suspension.resume = () => {
+            this.resuming = true;
+            try {
+                const result = child.resume();
+                if (result instanceof Sk.misceval.Suspension) {
+                    return this.follow(result);
+                }
+                this.imports.delete(this.name);
+                if (this.resolve) {
+                    this.resolve(result);
+                }
+                return result;
+            } catch (error) {
+                this.imports.delete(this.name);
+                if (this.reject) {
+                    this.reject(error);
+                }
+                throw error;
+            } finally {
+                this.resuming = false;
+            }
+        };
+        return suspension;
+    }
+}
+
 /**
  * @param {string} name name of module to import
  * @param {boolean=} dumpJS whether to output the generated js code
@@ -86,7 +167,6 @@ Sk.importSetUpPath = function (canSuspend) {
 Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, relativeToPackage, returnUndefinedOnTopLevelNotFound, canSuspend) {
     //dumpJS = true;
     var filename;
-    var prev;
     var parentModName;
     var parentModule;
     var modNameSplit;
@@ -125,15 +205,22 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
     ret = Sk.misceval.chain(topLevelModuleToReturn, function(topLevelModuleToReturn_) {
         topLevelModuleToReturn = topLevelModuleToReturn_;
 
+        const pending = SuspendedImport.get(modname);
+        if (pending) {
+            const waiter = pending.wait();
+            if (waiter) {
+                return waiter;
+            }
+        }
+
         // if leaf is already in sys.modules, early out
-        prev = Sk.sysmodules.quick$lookup(new Sk.builtin.str(modname));
+        const prev = Sk.sysmodules.quick$lookup(new Sk.builtin.str(modname));
         if (prev !== undefined) {
-            // if we're a dotted module, return the top level, otherwise ourselves
-            return topLevelModuleToReturn || prev;
+            return prev;
         }
         // not in sys.modules, continue
 
-        return Sk.misceval.chain(undefined, function() {
+        const result = Sk.misceval.chain(undefined, function() {
             var codeAndPath, co, googClosure;
             var searchFileName = name;
             var result;
@@ -316,11 +403,7 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
         }, function (modlocs) {
             var i;
             if (modlocs === undefined) {
-                if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
-                    return undefined;
-                } else {
-                    throw new Sk.builtin.ModuleNotFoundError("No module named " + Sk.misceval.objectRepr(new Sk.builtin.str(name)));
-                }
+                return undefined;
             }
 
             // Some builtin modules replace their globals entirely.
@@ -346,18 +429,25 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             }
 
             if (topLevelModuleToReturn) {
-                // if we were a dotted name, then we want to return the top-most
-                // package. we store ourselves into our parent as an attribute
+                // Publish the leaf on its parent before releasing waiting importers.
                 parentModule.tp$setattr(new Sk.builtin.str(modNameSplit[modNameSplit.length - 1]), module);
-                //print("import returning parent module, modname", modname, "__name__", toReturn.tp$getattr("__name__").v);
-                return topLevelModuleToReturn;
             }
-
-
-            //print("name", name, "modname", modname, "returning leaf");
-            // otherwise we return the actual module that we just imported
             return module;
         });
+
+        if (canSuspend && result instanceof Sk.misceval.Suspension) {
+            return new SuspendedImport(modname).follow(result);
+        }
+        return result;
+    }, function(leaf) {
+        // Missing-module handling and the return value depend on this caller.
+        if (leaf === undefined) {
+            if (returnUndefinedOnTopLevelNotFound && !topLevelModuleToReturn) {
+                return undefined;
+            }
+            throw new Sk.builtin.ModuleNotFoundError("No module named " + Sk.misceval.objectRepr(new Sk.builtin.str(name)));
+        }
+        return topLevelModuleToReturn || leaf;
     });
 
     return canSuspend ? ret : Sk.misceval.retryOptionalSuspensionOrThrow(ret);
@@ -495,21 +585,24 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
             // if they are not present on the module itself
             const chainedImports = [null];
 
-            const leafModule = Sk.sysmodules.mp$subscript(
-                new Sk.builtin.str((relativeToPackageName || "") +
-                    ((relativeToPackageName && name) ? "." : "") +
-                    name));
-
+            const leafName = (relativeToPackageName || "") + ((relativeToPackageName && name) ? "." : "") + name;
+            const leafModule = Sk.sysmodules.mp$subscript(new Sk.builtin.str(leafName));
             for (let i = 0; i < fromlist.length; i++) {
                 const fromName = fromlist[i];
 
-                // "ret" is the module we're importing from
-                // Only import from file system if we have not found the fromName in the current module
-                if (fromName !== "*" && leafModule.tp$getattr(new Sk.builtin.str(fromName)) === undefined) {
-                    chainedImports.push(() =>
-                        Sk.importModuleInternal_(fromName, undefined, undefined, undefined, leafModule, true, true)
-                    );
+                if (fromName === "*") {
+                    continue;
                 }
+                // Relative imports bind the child on its package before executing
+                // the body, so an existing attribute may still be initialising.
+                chainedImports.push(() => Sk.misceval.chain(
+                    leafModule.tp$getattr(new Sk.builtin.str(fromName), true),
+                    (attr) => {
+                        if (attr === undefined || SuspendedImport.get(leafName + "." + fromName)) {
+                            return Sk.importModuleInternal_(fromName, undefined, undefined, undefined, leafModule, true, true);
+                        }
+                    }
+                ));
             }
 
             return Sk.misceval.chain(...chainedImports, function() {
@@ -528,27 +621,42 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
     });
 };
 
-Sk.importStar = function (module, loc, global) {
-    var __all__ = module.tp$getattr(new Sk.builtin.str("__all__"));
-
-    if (__all__) {
-        // TODO this does not support naming *modules* in __all__,
-        // only variables
-        for(let it = Sk.abstr.iter(__all__), i = it.tp$iternext();
-            i !== undefined; i = it.tp$iternext()) {
-
-            loc[i.v] = Sk.abstr.gattr(module, i);
+Sk.importFrom = function (module, name) {
+    return Sk.misceval.chain(module.tp$getattr(name, true), (value) => {
+        if (value !== undefined) {
+            return value;
         }
-    } else {
-        let props = Object["getOwnPropertyNames"](module["$d"]);
-        for (let i in props) {
-            if (props[i].charAt(0) != "_") {
-                loc[props[i]] = module["$d"][props[i]];
-            }
+        // During a circular import a dotted child can be in sys.modules
+        // before its parent exposes it as an attribute.
+        const child = Sk.sysmodules.quick$lookup(new Sk.builtin.str(module.$d.__name__.v + "." + name.v));
+        if (child && child.$initializing) {
+            return child;
         }
-    }
+        throw new Sk.builtin.ImportError("cannot import name '" + name.v + "' from " + module.sk$attrError());
+    });
 };
 
+Sk.importStar = function (module, loc, global) {
+    function bind(name) {
+        const pending = SuspendedImport.get(module.$d.__name__.v + "." + name.v);
+        return Sk.misceval.chain(
+            pending && pending.wait(),
+            () => Sk.abstr.gattr(module, name, true),
+            (value) => {
+                loc[name.v] = value;
+            }
+        );
+    }
+    return Sk.misceval.chain(module.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
+        if (names) {
+            return Sk.misceval.iterFor(Sk.abstr.iter(names), bind);
+        }
+        const publicNames = Object.getOwnPropertyNames(module["$d"]).filter((name) => !name.startsWith("_"));
+        return Sk.misceval.iterArray(publicNames, (name) => bind(new Sk.builtin.str(name)));
+    });
+};
+
+Sk.exportSymbol("Sk.importFrom", Sk.importFrom);
 Sk.exportSymbol("Sk.importMain", Sk.importMain);
 Sk.exportSymbol("Sk.importMainWithBody", Sk.importMainWithBody);
 Sk.exportSymbol("Sk.importBuiltinWithBody", Sk.importBuiltinWithBody);

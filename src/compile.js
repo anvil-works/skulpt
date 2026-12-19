@@ -1906,12 +1906,14 @@ Compiler.prototype.cfromimport = function (s) {
         aliasOut = "'" + alias.name.v + "'";
         if (i === 0 && alias.name.v === "*") {
             Sk.asserts.assert(n === 1);
-            out("Sk.importStar(", mod, ",$loc, $gbl);");
+            out("$ret = Sk.importStar(", mod, ",$loc, $gbl);");
+            this._checkSuspension(s);
             return;
         }
 
-        got = this._gr("item", mod, ".tp$getattr(new Sk.builtin.str(", aliasOut, "))");
-        out("if (", got, " === undefined) { throw new Sk.builtin.ImportError(\"cannot import name '\" + ", aliasOut, " + \"' from \" + ", mod, ".sk$attrError()); }");
+        out("$ret = Sk.importFrom(", mod, ",new Sk.builtin.str(", aliasOut, "));");
+        this._checkSuspension(s);
+        got = this._gr("item", "$ret");
         storeName = alias.name;
         if (alias.asname) {
             storeName = alias.asname;

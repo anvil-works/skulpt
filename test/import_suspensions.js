@@ -1,0 +1,97 @@
+const assert = require("assert");
+require("../support/run/require-skulpt").requireSkulpt(false);
+
+const sources = {};
+const load = (name) => Sk.misceval.asyncToPromise(() => Sk.importModule(name, false, true));
+const suspend = Sk.misceval.promiseToSuspension;
+Sk.configure({
+    __future__: Sk.python3,
+    read(filename) {
+        const source = sources[filename];
+        if (source === undefined) {
+            throw "File not found: " + filename;
+        }
+        return typeof source === "function" ? source() : source;
+    },
+});
+
+async function run() {
+    // Both readers start before shared.py arrives. A third arrives mid-initialisation.
+    let reads = 0;
+    let finish;
+    const paused = new Promise((started) => {
+        Sk.builtins.pause_import = new Sk.builtin.func(() => suspend(new Promise((resolve) => {
+            finish = () => resolve(Sk.builtin.none.none$);
+            started();
+        })));
+    });
+    sources["./pkg/__init__.py"] = "__all__ = ['shared']\n";
+    sources["./pkg/shared.py"] = () => {
+        reads++;
+        return suspend(Promise.resolve("pause_import()\nclass Marker: pass\n"));
+    };
+    for (const caller of ["first", "second", "third"]) {
+        sources["./pkg/" + caller + ".py"] = "from . import shared\nmarker = shared.Marker\n";
+    }
+    const first = load("pkg.first");
+    const second = load("pkg.second");
+    await paused;
+    const third = load("pkg.third");
+    // A wildcard reader must wait for the same relative import as a named one.
+    sources["./pkg/star.py"] = "from . import *\nmarker = shared.Marker\n";
+    const star = load("pkg.star");
+    finish();
+    const [pkg] = await Promise.all([first, second, third, star]);
+    assert.strictEqual(reads, 1);
+    for (const caller of [pkg.$d.first, pkg.$d.second, pkg.$d.third, pkg.$d.star]) {
+        assert.strictEqual(caller.$d.shared, pkg.$d.shared);
+        assert.strictEqual(caller.$d.marker, pkg.$d.shared.$d.Marker);
+    }
+
+    // A dotted import publishes the child on its parent only after its body
+    // finishes. Its sibling can still access the module in a circular import.
+    sources["./cycle/__init__.py"] = "";
+    sources["./cycle/a.py"] = () => suspend(Promise.resolve("x = 1\nfrom . import b\n"));
+    sources["./cycle/b.py"] = () => suspend(Promise.resolve("from . import a\ny = a.x\n"));
+    const cycle = await load("cycle.a");
+    assert.strictEqual(cycle.$d.b.$d.y.v, 1);
+
+    // Two suspended imports can form a cycle even when started independently.
+    sources["./left.py"] = () => suspend(Promise.resolve("import right\n"));
+    sources["./right.py"] = () => suspend(Promise.resolve("import left\n"));
+    const [left, right] = await Promise.all([load("left"), load("right")]);
+    assert.strictEqual(left.$d.right, right);
+    assert.strictEqual(right.$d.left, left);
+
+    sources["./broken.py"] = () => suspend(Promise.reject(new Sk.builtin.RuntimeError("Reload the app")));
+    const reload = (error) => error instanceof Sk.builtin.RuntimeError && /Reload the app/.test(String(error));
+    await Promise.all([assert.rejects(load("broken"), reload), assert.rejects(load("broken"), reload)]);
+    sources["./broken.py"] = "value = 42\n";
+    assert.strictEqual((await load("broken")).$d.value.v, 42);
+
+    // Module __getattr__ may suspend and need not cache its result.
+    Sk.builtins.resolve_export = new Sk.builtin.func((name) => suspend(Promise.resolve(name)));
+    sources["./exports.py"] = `
+__all__ = ["first", "second"]
+def __getattr__(name):
+    return resolve_export(name)
+`;
+    sources["./named.py"] = "from exports import first as alias, second\n";
+    sources["./wildcard.py"] = "from exports import *\n";
+    const named = await load("named");
+    assert.strictEqual(named.$d.alias.v, "first");
+    assert.strictEqual(named.$d.second.v, "second");
+    const wildcard = await load("wildcard");
+    assert.strictEqual(wildcard.$d.first.v, "first");
+    assert.strictEqual(wildcard.$d.second.v, "second");
+
+    // Existing read hooks can also signal a path miss asynchronously.
+    sources["./missing.py"] = () => suspend(Promise.reject(new Error("File not found")));
+    await assert.rejects(load("missing"), Sk.builtin.ModuleNotFoundError);
+}
+
+const timeout = setTimeout(() => assert.fail("Imports did not finish"), 5000);
+run().finally(() => clearTimeout(timeout)).catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});
