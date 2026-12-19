@@ -3,10 +3,12 @@ const fs = require("fs");
 require("../support/run/require-skulpt").requireSkulpt(false);
 
 const sources = {};
+const downloads = new WeakSet();
 const load = (name, handlers) => Sk.misceval.asyncToPromise(() => Sk.importModule(name, false, true), handlers);
 const suspend = Sk.misceval.promiseToSuspension;
 Sk.configure({
     __future__: Sk.python3,
+    shouldWaitForImport: (promise) => downloads.has(promise),
     read(filename) {
         const source = sources[filename];
         if (source === undefined) {
@@ -31,9 +33,9 @@ async function testOverlappingReads() {
 }
 
 function download(source) {
-    const read = suspend(Promise.resolve(source));
-    read.data.sourceDownload = true;
-    return read;
+    const promise = Promise.resolve(source);
+    downloads.add(promise);
+    return suspend(promise);
 }
 
 async function testDependencyDownloads() {
@@ -144,6 +146,15 @@ def __getattr__(name):
     sources["generated/child.py"] = "value = 42\n";
     sources["./reader.py"] = "from dynamic import child\nvalue = child.value\n";
     assert.strictEqual((await load("reader")).$d.value.v, 42);
+
+    // A subsequent configuration may use the same reader without opting in.
+    // An ordinary import then returns the partial module immediately.
+    Sk.configure({ __future__: Sk.python3 });
+    sources["./partial.py"] = "import final_dependency\n";
+    sources["./final_dependency.py"] = () => download("value = 42\n");
+    const loading = load("partial");
+    const partial = Sk.importModule("partial", false, true);
+    assert.strictEqual(partial, await loading);
 }
 
 const timeout = setTimeout(() => assert.fail("Imports did not finish"), 5000);
