@@ -229,6 +229,7 @@ function loadSkulptFastSlow(ret, name, outfile) {
             fastFiles[filename] = 4;
         }
     }
+    // The numbered chunks hold the sources. The catalogue groups paths by Python import.
     const catalogue = require("./stdlib-groups")({ ...group1, ...group2, ...group3, ...slowFiles });
     fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify(catalogue, null, 2) + "\n", "utf8");
     const contents = "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}";

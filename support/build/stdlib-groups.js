@@ -22,6 +22,10 @@ const importsAtStartup = {
     "unittest.loader": ["functools", "unittest.suite"],
 };
 
+function moduleNameFromPath(path) {
+    return path.replace(/^src\/(lib|builtin)\//, "").replace(/(\/__init__)?\.(py|js)$/, "").replace(/\//g, ".");
+}
+
 function filesForImport(name, paths, imports) {
     // Iterating a Set also visits entries added in the loop. A shared dependency
     // or a cycle adds each module only once.
@@ -34,17 +38,16 @@ function filesForImport(name, paths, imports) {
     return [...required].map(moduleName => paths.get(moduleName)).sort();
 }
 
-// The Anvil IDE uses direct module names to explain why an import is needed.
-// The runner uses the corresponding file paths to send the whole group at once.
-// The caller supplies just the numbered chunks. Core files are already present.
+// The Anvil IDE follows direct imports to explain why a module is needed.
+// For each module, the runtime server needs its own file and the files it
+// imports, even when they come from different chunks. The core is already loaded.
 module.exports = function stdlibGroups(files) {
     const paths = new Map();
     for (const [path, source] of Object.entries(files)) {
         if (source.startsWith("import _sk_fail")) {
             continue; // Stub for an unimplemented module.
         }
-        const name = path.replace(/^src\/(lib|builtin)\//, "").replace(/(\/__init__)?\.(py|js)$/, "").replace(/\//g, ".");
-        paths.set(name, path);
+        paths.set(moduleNameFromPath(path), path);
     }
 
     const imports = {};
