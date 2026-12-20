@@ -100,6 +100,28 @@ class ImportTests(unittest.TestCase):
         self.assertIs(star_reader.child, child)
         self.assertEqual(child.value, 42)
 
+    def test_string_fromlist(self):
+        # "child" requests five single-letter names. "*" expands __all__.
+        name = "test_import.data.star"
+        package = __import__(name, fromlist="child")
+        self.assertIs(package, sys.modules[name])
+        self.assertFalse(hasattr(package, "child"))
+        self.assertEqual(__import__(name, fromlist="*").child.value, 42)
+
+    def test_non_string_import_names(self):
+        from .data import star
+        from .data.star import child
+
+        with self.assertRaises(TypeError):
+            __import__(star.__name__, fromlist=[object()])
+
+        # Packages look for child modules first. Plain modules go straight
+        # to copying the exports into the importing namespace.
+        for module in (star, child):
+            module.__all__ = [123]
+            with self.assertRaises(TypeError):
+                exec("from " + module.__name__ + " import *")
+
     def test_package_path_from_getattr(self):
         from .data.dynamic_path import child
         self.assertEqual(child.value, 42)

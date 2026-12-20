@@ -391,6 +391,17 @@ Sk.importBuiltinWithBody = function (name, dumpJS, body, canSuspend) {
     return Sk.importModuleInternal_(name, dumpJS, "__builtin__."+name, body, undefined, false, canSuspend);
 };
 
+// Keep Python names intact until validation. Converting an arbitrary object
+// to JS can produce undefined, which iterArray treats as the end of the list.
+function forEachImportName(names, source, visit) {
+    return Sk.misceval.iterFor(Sk.abstr.iter(names), (name) => {
+        if (!Sk.builtin.checkString(name)) {
+            throw new Sk.builtin.TypeError("Item in " + source + " must be str, not " + Sk.abstr.typeName(name));
+        }
+        return visit(name);
+    });
+}
+
 // Like importlib._handle_fromlist, try to load missing package attributes
 // as child modules, including the names listed in __all__ for a star import.
 function loadFromList(pkg, fromlist) {
@@ -402,16 +413,23 @@ function loadFromList(pkg, fromlist) {
         });
     }
 
-    return Sk.misceval.iterArray(fromlist, (name) => {
-        if (name !== "*") {
-            return loadChild(new Sk.builtin.str(name));
+    function loadName(name) {
+        if (name.v !== "*") {
+            return loadChild(name);
         }
         return Sk.misceval.chain(pkg.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
             if (names) {
-                return Sk.misceval.iterFor(Sk.abstr.iter(names), loadChild);
+                return forEachImportName(names, "__all__", loadChild);
             }
         });
-    });
+    }
+
+    // Compiled imports pass a JS array of names. Direct calls to __import__
+    // pass a Python iterable, including strings (one name per character).
+    if (Array.isArray(fromlist)) {
+        return Sk.misceval.iterArray(fromlist, (name) => loadName(new Sk.builtin.str(name)));
+    }
+    return forEachImportName(fromlist, "fromlist", loadName);
 }
 
 Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
@@ -476,7 +494,10 @@ Sk.builtin.__import__ = function (name, globals, locals, fromlist, level) {
             return ret;
         }
     }, function(ret) {
-        if (!fromlist || !fromlist.length) {
+        if (typeof fromlist === "string") {
+            fromlist = new Sk.builtin.str(fromlist);
+        }
+        if (Array.isArray(fromlist) ? !fromlist.length : !Sk.misceval.isTrue(fromlist)) {
             return ret;
         }
         // With a fromlist the caller needs the leaf rather than the top-level package.
@@ -519,7 +540,7 @@ Sk.importFrom = function (module, name) {
 Sk.importStar = function (module, loc, global) {
     return Sk.misceval.chain(module.tp$getattr(new Sk.builtin.str("__all__"), true), (names) => {
         if (names) {
-            return Sk.misceval.iterFor(Sk.abstr.iter(names), (name) =>
+            return forEachImportName(names, "__all__", (name) =>
                 Sk.misceval.chain(Sk.abstr.gattr(module, name, true), (value) => {
                     loc[name.v] = value;
                 })
