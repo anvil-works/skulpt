@@ -48,29 +48,43 @@ Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 
 /**
  * @description
- * Well this seems pretty obvious by the name what it should do..
+ * Resume optional suspensions and raise SuspensionError at any call that would block.
  *
  * @param {Sk.misceval.Suspension} susp
  * @param {string=} message
  */
 Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
     while (susp instanceof Sk.misceval.Suspension) {
-        if (!susp.optional) {
-            const err = new Sk.builtin.SuspensionError(message || "Cannot call a function that blocks or suspends here");
-            let prev_susp = susp;
-            const tb = [];
-            while (prev_susp != null) {
-                if (prev_susp.$lineno) {
-                    // compile code added attributes so fill the traceback
-                    tb.push({ filename: prev_susp.$filename, lineno: prev_susp.$lineno, colno: prev_susp.$colno });
-                }
-                prev_susp = prev_susp.child;
-            }
-            tb.reverse();
-            err.traceback.push(...tb);
+        if (susp.optional) {
+            susp = susp.resume();
+            continue;
+        }
+        if (susp.data && susp.data["type"] === SUSP_PROMISE) {
+            // The operation has already started. Nobody is awaiting its result.
+            Promise.resolve(susp.data["promise"]).catch(() => {});
+        }
+        // Raise at the blocked call. The normal resume path runs enclosing
+        // cleanup and adds Python frames to the traceback as it unwinds.
+        // If a handler tries to block again, the loop must reject that wait too.
+        const err = new Sk.builtin.SuspensionError(message || "Cannot call a function that blocks or suspends here");
+        if (!susp.child) {
             throw err;
         }
-        susp = susp.resume();
+        let leaf = susp.child;
+        while (leaf.child) {
+            leaf = leaf.child;
+        }
+        // The leaf expects the result of a wait we cannot perform. Skip its
+        // resume, but let each enclosing frame handle the exception as usual.
+        const original = leaf.resume;
+        leaf.resume = () => {
+            throw err;
+        };
+        try {
+            susp = susp.resume();
+        } finally {
+            leaf.resume = original;
+        }
     }
     return susp;
 };

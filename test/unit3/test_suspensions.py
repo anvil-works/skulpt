@@ -109,6 +109,34 @@ class Test_Suspensions(unittest.TestCase):
         self.assertFalse(0 in x)
         self.assertTrue(1 in x)
     
+    def test_synchronous_repr_unwinds_at_the_blocking_call(self):
+        events = []
+
+        class Example:
+            def __repr__(self):
+                try:
+                    sleep(0)
+                    events.append("continued")
+                finally:
+                    events.append("cleanup")
+                return "example"
+
+        with self.assertRaises(Exception) as error:
+            repr(Example())
+        self.assertEqual(type(error.exception).__name__, "SuspensionError")
+        self.assertEqual(events, ["cleanup"])
+
+    def test_synchronous_repr_can_recover_without_suspending(self):
+        class Example:
+            def __repr__(self):
+                try:
+                    sleep(0)
+                except Exception as error:
+                    return type(error).__name__
+                return "continued"
+
+        self.assertEqual(repr(Example()), "SuspensionError")
+
     def test_suspension_error(self):
         x = SleepingDunderFail()
         with self.assertRaises(Exception) as e:
