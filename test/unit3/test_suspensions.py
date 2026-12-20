@@ -126,16 +126,20 @@ class Test_Suspensions(unittest.TestCase):
         self.assertEqual(type(error.exception).__name__, "SuspensionError")
         self.assertEqual(events, ["cleanup"])
 
-    def test_synchronous_repr_can_recover_without_suspending(self):
+    def test_synchronous_repr_can_handle_each_blocking_call(self):
+        errors = []
+
         class Example:
             def __repr__(self):
-                try:
-                    sleep(0)
-                except Exception as error:
-                    return type(error).__name__
-                return "continued"
+                for _ in range(2):
+                    try:
+                        sleep(0)
+                    except Exception as error:
+                        errors.append(type(error).__name__)
+                return "fallback"
 
-        self.assertEqual(repr(Example()), "SuspensionError")
+        self.assertEqual(repr(Example()), "fallback")
+        self.assertEqual(errors, ["SuspensionError", "SuspensionError"])
 
     def test_suspension_error(self):
         x = SleepingDunderFail()
