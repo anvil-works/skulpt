@@ -109,22 +109,27 @@ class Test_Suspensions(unittest.TestCase):
         self.assertFalse(0 in x)
         self.assertTrue(1 in x)
     
-    def test_synchronous_repr_unwinds_at_the_blocking_call(self):
-        events = []
-
+    def test_synchronous_repr_rejects_sleep_even_in_finally(self):
         class Example:
+            cleanup_error = None
+
             def __repr__(self):
                 try:
                     sleep(0)
-                    events.append("continued")
                 finally:
-                    events.append("cleanup")
+                    # Catch only the cleanup failure so the original error still escapes.
+                    try:
+                        sleep(0)
+                    except Exception as error:
+                        self.cleanup_error = error
                 return "example"
 
-        with self.assertRaises(Exception) as error:
-            repr(Example())
-        self.assertEqual(type(error.exception).__name__, "SuspensionError")
-        self.assertEqual(events, ["cleanup"])
+        example = Example()
+        with self.assertRaises(Exception) as original:
+            repr(example)
+        self.assertEqual(type(original.exception).__name__, "SuspensionError")
+        self.assertEqual(type(example.cleanup_error).__name__, "SuspensionError")
+        self.assertIsNot(example.cleanup_error, original.exception)
 
     def test_synchronous_repr_can_handle_each_blocking_call(self):
         errors = []
