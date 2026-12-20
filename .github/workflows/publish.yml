@@ -1,0 +1,216 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, test, and pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --openssl-legacy-provider
+    outputs:
+      package_name: ${{ steps.meta.outputs.package_name }}
+      version: ${{ steps.meta.outputs.version }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate tag, version, and branch policy
+        id: meta
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag_version="${TAG_NAME#v}"
+          pkg_name=$(node -p "require('./package.json').name")
+          pkg_version=$(node -p "require('./package.json').version")
+          pkg_private=$(node -p "Boolean(require('./package.json').private)")
+
+          if [[ "$pkg_private" == "true" ]]; then
+            echo "package.json has private: true and cannot be published." >&2
+            exit 1
+          fi
+
+          if [[ "$tag_version" != "$pkg_version" ]]; then
+            echo "Tag $TAG_NAME ($tag_version) does not match package.json version ($pkg_version)." >&2
+            exit 1
+          fi
+
+          if [[ "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            dist_tag="latest"
+          elif [[ "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-canary\.(0|[1-9][0-9]*)$ ]]; then
+            dist_tag="canary"
+          elif [[ "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev\.(0|[1-9][0-9]*)$ ]]; then
+            dist_tag="dev"
+          else
+            echo "Unsupported release version format: $pkg_version" >&2
+            exit 1
+          fi
+
+          if [[ "$dist_tag" == "latest" ]]; then
+            status=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...master" --jq '.status')
+            if [[ "$status" != "identical" && "$status" != "ahead" ]]; then
+              echo "Stable (latest) releases must be tagged from master (compare status: $status)." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "package_name=$pkg_name"
+            echo "version=$pkg_version"
+            echo "dist_tag=$dist_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build release artifacts
+        run: npm run build:release
+
+      - name: Run tests
+        run: npm test && npm run test:runtime
+
+      - name: Pack and verify tarball
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pkg" "$RUNNER_TEMP/verify"
+          npm pack --pack-destination "$RUNNER_TEMP/pkg"
+
+          tarballs=("$RUNNER_TEMP"/pkg/*.tgz)
+          if [[ "${#tarballs[@]}" -ne 1 ]]; then
+            echo "Expected exactly 1 tarball, found ${#tarballs[@]}." >&2
+            exit 1
+          fi
+
+          tar -xzf "${tarballs[0]}" -C "$RUNNER_TEMP/verify"
+
+          node - "$RUNNER_TEMP/verify/package" "$VERSION" "$EXPECTED_SHA" <<'EOF'
+          const assert = require("assert");
+          const fs = require("fs");
+          const path = require("path");
+          const vm = require("vm");
+
+          const [pkgDir, expectedVersion, expectedSha] = process.argv.slice(2);
+
+          function listFiles(dir, prefix = "") {
+            const entries = [];
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+              if (entry.isDirectory()) {
+                entries.push(...listFiles(path.join(dir, entry.name), rel));
+              } else {
+                entries.push(rel);
+              }
+            }
+            return entries.sort();
+          }
+
+          const expectedFiles = [
+            "LICENSE",
+            "README.md",
+            "dist/debugger.js",
+            "dist/skulpt-stdlib.js",
+            "dist/skulpt.js",
+            "dist/skulpt.js.map",
+            "dist/skulpt.min.js",
+            "dist/skulpt.min.js.gz",
+            "dist/skulpt.min.js.map",
+            "main.js",
+            "package.json",
+          ];
+          assert.deepStrictEqual(listFiles(pkgDir), expectedFiles);
+
+          const skulpt = require(pkgDir);
+          assert.strictEqual(skulpt.build.version, expectedVersion);
+          assert.strictEqual(skulpt.build.githash, expectedSha);
+
+          let out = "";
+          skulpt.configure({
+            output: (text) => {
+              out += text;
+            },
+            __future__: skulpt.python3,
+          });
+          skulpt.importMainWithBody("<stdin>", false, "import math\nprint(int(math.sqrt(144)))\n", false);
+          assert.strictEqual(out, "12\n");
+
+          const devContext = { console, TextEncoder, TextDecoder, setTimeout, clearTimeout };
+          vm.runInNewContext(fs.readFileSync(path.join(pkgDir, "dist", "skulpt.js"), "utf8"), devContext);
+          assert.strictEqual(devContext.Sk.build.version, expectedVersion);
+          assert.strictEqual(devContext.Sk.build.githash, expectedSha);
+          EOF
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/pkg/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "24"
+
+      - name: Ensure npm supports OIDC trusted publishing
+        run: |
+          set -euo pipefail
+          npm_ver=$(npm --version)
+          echo "Bundled npm version: $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "$npm_ver" || npm install -g npm@11
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/pkg
+
+      - name: Publish tarball via OIDC
+        env:
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          if npm view "${PACKAGE_NAME}@${VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "${PACKAGE_NAME}@${VERSION} is already published on npm." >&2
+            exit 1
+          fi
+          tarballs=("$RUNNER_TEMP"/pkg/*.tgz)
+          if [[ "${#tarballs[@]}" -ne 1 ]]; then
+            echo "Expected exactly 1 tarball, found ${#tarballs[@]}." >&2
+            exit 1
+          fi
+          npm publish "${tarballs[0]}" --access public --tag "$DIST_TAG" --registry https://registry.npmjs.org
