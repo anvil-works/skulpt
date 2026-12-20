@@ -260,7 +260,8 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             const pyAttrName = new Sk.builtin.str(name);
 
             // Now we know this module exists, we can add it to the cache
-            Sk.sysmodules.mp$ass_subscript(pyModName, module);
+            const modules = Sk.sysmodules;
+            modules.mp$ass_subscript(pyModName, module);
             if (relativeToPackage) {
                 relativeToPackage.tp$setattr(pyAttrName, module);
             }
@@ -291,8 +292,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
             };
 
             setInitializing(true);
-            // our module might suspend so we need to wrap it in a suspendable try catch
-            // we can only setInitializing to false once the suspensions have completed
             return Sk.misceval.tryCatch(
                 () =>
                     Sk.misceval.chain(modscope(module["$d"]), (rv) => {
@@ -311,6 +310,18 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                     }
                     setInitializing(false);
                     throw e;
+                },
+                () => {
+                    // The host stopped the import. A later run may have replaced
+                    // sys.modules or its entries. Remove only our own bindings,
+                    // without calling Python attribute hooks on the package.
+                    setInitializing(false);
+                    if (modules.quick$lookup(pyModName) === module) {
+                        modules.pop$item(pyModName);
+                    }
+                    if (relativeToPackage && relativeToPackage.$d[pyAttrName.$mangled] === module) {
+                        delete relativeToPackage.$d[pyAttrName.$mangled];
+                    }
                 }
             );
         }, function (modlocs) {

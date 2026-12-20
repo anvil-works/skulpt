@@ -46,6 +46,28 @@ Sk.misceval.Suspension = function Suspension(resume, child, data) {
 };
 Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 
+// A host can stop execution without resuming Python. Walk the paused stack
+// so each frame can release its own state without running Python code.
+// A frame must clear its $onAbort hook when it starts to resume. From then
+// on, its normal return and exception paths own cleanup.
+function abortSuspension(susp, error) {
+    if (susp.data && susp.data.type === SUSP_PROMISE) {
+        // The host may have stopped before attaching a rejection handler.
+        Promise.resolve(susp.data.promise).catch(() => {});
+    }
+    for (let frame = susp; frame; frame = frame.child) {
+        const cleanup = frame.$onAbort;
+        if (cleanup) {
+            frame.$onAbort = undefined;
+            try {
+                cleanup(error);
+            } catch {
+                // Preserve the original error and still release the remaining frames.
+            }
+        }
+    }
+}
+
 /**
  * @description
  * Well this seems pretty obvious by the name what it should do..
@@ -68,9 +90,15 @@ Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
             }
             tb.reverse();
             err.traceback.push(...tb);
+            abortSuspension(susp, err);
             throw err;
         }
-        susp = susp.resume();
+        try {
+            susp = susp.resume();
+        } catch (error) {
+            abortSuspension(susp, error);
+            throw error;
+        }
     }
     return susp;
 };
@@ -929,13 +957,17 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
             var r = suspendablefn();
 
             (function handleResponse(r) {
+                function abort(error) {
+                    abortSuspension(r, error);
+                    reject(error);
+                }
                 try {
                     // jsh*nt insists these be defined outside the loop
                     var resume = function () {
                         try {
                             handleResponse(r.resume());
                         } catch (e) {
-                            reject(e);
+                            abort(e);
                         }
                     };
                     var resumeWithData = function resolved(x) {
@@ -943,7 +975,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                             r.data["result"] = x;
                             resume();
                         } catch (e) {
-                            reject(e);
+                            abort(e);
                         }
                     };
                     var resumeWithError = function rejected(e) {
@@ -951,7 +983,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                             r.data["error"] = e;
                             resume();
                         } catch (ex) {
-                            reject(ex);
+                            abort(ex);
                         }
                     };
 
@@ -965,7 +997,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
                         if (handler) {
                             var handlerPromise = handler(r);
                             if (handlerPromise) {
-                                handlerPromise.then(handleResponse, reject);
+                                handlerPromise.then(handleResponse, abort);
                                 return;
                             }
                         }
@@ -995,7 +1027,7 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
 
                     resolve(r);
                 } catch (e) {
-                    reject(e);
+                    abort(e);
                 }
             })(r);
         } catch (e) {
@@ -1081,7 +1113,9 @@ Sk.exportSymbol("Sk.misceval.chain", Sk.misceval.chain);
 
 /**
  * Catch any exceptions thrown by a function, or by resuming any suspension it
- * returns.
+ * returns. If the host abandons a suspension without resuming it, the optional
+ * onAbort(error) callback can synchronously release resources. Normal promise
+ * rejections resume Python and go through catchFn instead.
  *
  *     var result = Sk.misceval.tryCatch(asyncFunc, function(err) {
  *       console.log(err);
@@ -1090,7 +1124,7 @@ Sk.exportSymbol("Sk.misceval.chain", Sk.misceval.chain);
  * Because exceptions are returned asynchronously aswell you can't catch them
  * with a try/catch. That's what this function is for.
  */
-Sk.misceval.tryCatch = function (tryFn, catchFn) {
+Sk.misceval.tryCatch = function (tryFn, catchFn, onAbort) {
     var r;
 
     try {
@@ -1101,8 +1135,14 @@ Sk.misceval.tryCatch = function (tryFn, catchFn) {
 
     if (r instanceof Sk.misceval.Suspension) {
         var susp = new Sk.misceval.Suspension(undefined, r);
+        if (onAbort) {
+            susp.$onAbort = onAbort;
+        }
         susp.resume = function () {
-            return Sk.misceval.tryCatch(r.resume, catchFn);
+            if (onAbort) {
+                susp.$onAbort = undefined;
+            }
+            return Sk.misceval.tryCatch(r.resume, catchFn, onAbort);
         };
         return susp;
     } else {
