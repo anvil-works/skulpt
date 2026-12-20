@@ -433,7 +433,8 @@ const unhandledPythonObject = (obj) => {
             }
         }
     }
-    const pyWrappedCallable = (...args) => {
+    const pyWrappedCallable = (...args) => Sk.misceval.$independentCall(invoke, args);
+    const invoke = (args) => {
         args = args.map((x) => toPy(x, pyHooks));
         let ret = Sk.misceval.tryCatch(
             () => Sk.misceval.chain(obj.tp$call(args), (res) => toJs(res, jsHooks)),
