@@ -24,9 +24,9 @@ Sk.importSearchPathForName = function (name, ext, searchPath) {
             Sk.misceval.tryCatch(function() {
                 return Sk.read(filename);
             }, function(e) {
-                // Read hooks traditionally throw for missing paths. A RuntimeError
-                // signals that the hook found the file but could not load it.
-                if (e instanceof Sk.builtin.RuntimeError) {
+                // Readers may throw even OSError for a missing candidate. Only
+                // ModuleReadError tells us to stop searching for this module.
+                if (e instanceof Sk.builtin.ModuleReadError) {
                     throw e;
                 }
             }),
