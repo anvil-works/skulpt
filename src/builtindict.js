@@ -145,7 +145,7 @@ Sk.abstr.setUpModuleMethods("builtins", Sk.builtins, {
     // },
 
     __import__: {
-        $meth(name, globals, _locals, formlist, level) {
+        $meth(name, globals, _locals, fromlist, level) {
             if (!Sk.builtin.checkString(name)) {
                 throw new Sk.builtin.TypeError("__import__() argument 1 must be str, not " + name.tp$name);
             } else if (name.v === "" && level.v === 0) {
@@ -153,10 +153,9 @@ Sk.abstr.setUpModuleMethods("builtins", Sk.builtins, {
             }
             // check globals - locals is just ignored __import__
             globals = globLocToJs(globals, "globals") || {};
-            formlist = Sk.ffi.remapToJs(formlist);
             level = Sk.ffi.remapToJs(level);
 
-            return Sk.builtin.__import__(name, globals, undefined, formlist, level);
+            return Sk.builtin.__import__(name, globals, undefined, fromlist, level);
         },
         $flags: {
             NamedArgs: ["name", "globals", "locals", "fromlist", "level"],
