@@ -23,7 +23,13 @@ Sk.importSearchPathForName = function (name, ext, searchPath) {
         return Sk.misceval.chain(
             Sk.misceval.tryCatch(function() {
                 return Sk.read(filename);
-            }, function(e) { /* Exceptions signal "not found" */ }),
+            }, function(e) {
+                // Readers may throw even OSError for a missing candidate. Only
+                // ModuleReadError tells us to stop searching for this module.
+                if (e instanceof Sk.builtin.ModuleReadError) {
+                    throw e;
+                }
+            }),
             function(code) {
                 if (code !== undefined) {
                     // This will cause the iterFor() to return the specified value

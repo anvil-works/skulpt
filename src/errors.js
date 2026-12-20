@@ -411,6 +411,7 @@ Sk.builtin.NameError = NameError;
 Sk.builtin.UnboundLocalError = UnboundLocalError;
 Sk.builtin.OSError = OSError;
 Sk.builtin.IOError = OSError;
+Sk.builtin.ModuleReadError = simpleExtends(OSError, "ModuleReadError", "A module was found but its source could not be read.");
 Sk.builtin.FileNotFoundError = FileNotFoundError;
 Sk.builtin.TimeoutError = TimeoutError;
 Sk.builtin.ReferenceError = ReferenceError;
