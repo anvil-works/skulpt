@@ -959,8 +959,6 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
 
             (function handleResponse(r) {
                 function abort(error) {
-                    // A host can throw before the importer's resume() runs.
-                    // Only frames we never entered still have an abort hook.
                     if (r instanceof Sk.misceval.Suspension) {
                         abortSuspension(r, error);
                     }

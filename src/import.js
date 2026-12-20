@@ -298,32 +298,17 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 if (modules.quick$lookup(pyModName) === module) {
                     modules.pop$item(pyModName);
                 }
-                if (relativeToPackage && relativeToPackage.$d[pyAttrName.$mangled] === module) {
-                    delete relativeToPackage.$d[pyAttrName.$mangled];
+                const packageDict = relativeToPackage && relativeToPackage.$d;
+                if (packageDict && packageDict[pyAttrName.$mangled] === module) {
+                    delete packageDict[pyAttrName.$mangled];
                 }
             }
 
-            function finishModule(result) {
-                if (!(result instanceof Sk.misceval.Suspension)) {
-                    setInitializing(false);
-                    return result;
-                }
-
-                // The host can stop at any pause. Once we resume, tryCatch
-                // handles errors and the next pause gets its own abort hook.
-                const frame = new Sk.misceval.Suspension(undefined, result);
-                frame.$onAbort = abortImport;
-                frame.resume = () => {
-                    frame.$onAbort = undefined;
-                    return finishModule(result.resume());
-                };
-                return frame;
-            }
-
-            setInitializing(true);
-            return Sk.misceval.tryCatch(
-                () => finishModule(modscope(module["$d"])),
-                (e) => {
+            function runModule(paused) {
+                let result;
+                try {
+                    result = paused ? paused.resume() : modscope(module["$d"]);
+                } catch (e) {
                     try {
                         // don't cache a module if it raised an exception on load
                         Sk.abstr.objectDelItem(Sk.sysmodules, pyModName);
@@ -336,7 +321,25 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                     setInitializing(false);
                     throw e;
                 }
-            );
+
+                if (!(result instanceof Sk.misceval.Suspension)) {
+                    setInitializing(false);
+                    return result;
+                }
+
+                const frame = new Sk.misceval.Suspension(undefined, result);
+                frame.$onAbort = abortImport;
+                frame.resume = () => {
+                    // The importer may raise on this same resume after our
+                    // module finishes. Its failure must not evict our module.
+                    frame.$onAbort = undefined;
+                    return runModule(result);
+                };
+                return frame;
+            }
+
+            setInitializing(true);
+            return runModule();
         }, function (modlocs) {
             var i;
             if (modlocs === undefined) {

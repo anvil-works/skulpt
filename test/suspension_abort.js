@@ -4,6 +4,8 @@ require("../support/run/require-skulpt").requireSkulpt(false);
 const sources = {
     "./two_pauses.py": "pause()\nrequest()\n",
     "./recovered.py": "try:\n    request()\nexcept ValueError:\n    recovered = True\n",
+    "./broken.py": "import dependency\nraise ValueError('after import')\n",
+    "./dependency.py": "pause()\nready = True\n",
     "./page.py": "import layout\nready = layout.ready\n",
     "./pkg/__init__.py": "def load():\n    from . import child\n",
     "./pkg/child.py": "pause()\n",
@@ -40,6 +42,15 @@ async function testInterruptedImport() {
     assert.strictEqual(lookup("layout"), undefined);
     const page = await Sk.misceval.asyncToPromise(loadPage);
     assert.strictEqual(page.$d.ready, Sk.builtin.bool.true$);
+}
+
+async function testCompletedDependencySurvivesImporterFailure() {
+    // Both modules resume on the same turn. Only the importer fails.
+    const load = () => Sk.importModule("broken", false, true);
+    await assert.rejects(Sk.misceval.asyncToPromise(load), Sk.builtin.ValueError);
+    assert.strictEqual(lookup("broken"), undefined);
+    assert(lookup("dependency"), "The completed dependency should still be cached");
+    assert.strictEqual(lookup("dependency").$d.ready, Sk.builtin.bool.true$);
 }
 
 async function testReplacedModule() {
@@ -100,6 +111,7 @@ async function testPythonCanCatchRejection() {
 
 async function run() {
     await testInterruptedImport();
+    await testCompletedDependencySurvivesImporterFailure();
     await testReplacedModule();
     await testHostRejection();
     await testPythonCanCatchRejection();
