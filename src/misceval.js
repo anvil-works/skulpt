@@ -60,7 +60,8 @@ Sk.misceval.retryOptionalSuspensionOrThrow = function (susp, message) {
             continue;
         }
         if (susp.data && susp.data["type"] === SUSP_PROMISE) {
-            // The operation has already started. Nobody is awaiting its result.
+            // The operation can still reject after we raise SuspensionError below.
+            // Attach a rejection handler now and fall through without waiting.
             Promise.resolve(susp.data["promise"]).catch(() => {});
         }
         // Raise at the blocked call. The normal resume path runs enclosing
