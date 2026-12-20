@@ -48,8 +48,9 @@ Sk.exportSymbol("Sk.misceval.Suspension", Sk.misceval.Suspension);
 
 // A host can stop execution without resuming Python. Walk the paused stack
 // so each frame can release its own state without running Python code.
-// A frame must clear its $onAbort hook when it starts to resume. From then
-// on, its normal return and exception paths own cleanup.
+// Even a call to resume() can leave frames paused if an outer wrapper throws
+// before it reaches its child. Each frame clears $onAbort as it starts to
+// resume, so the walk skips frames that handled their own return or error.
 function abortSuspension(susp, error) {
     if (susp.data && susp.data.type === SUSP_PROMISE) {
         // The host may have stopped before attaching a rejection handler.
@@ -958,7 +959,11 @@ Sk.misceval.asyncToPromise = function (suspendablefn, suspHandlers) {
 
             (function handleResponse(r) {
                 function abort(error) {
-                    abortSuspension(r, error);
+                    // A host can throw before the importer's resume() runs.
+                    // Only frames we never entered still have an abort hook.
+                    if (r instanceof Sk.misceval.Suspension) {
+                        abortSuspension(r, error);
+                    }
                     reject(error);
                 }
                 try {
