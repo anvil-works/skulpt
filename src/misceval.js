@@ -1118,9 +1118,7 @@ Sk.exportSymbol("Sk.misceval.chain", Sk.misceval.chain);
 
 /**
  * Catch any exceptions thrown by a function, or by resuming any suspension it
- * returns. If the host abandons a suspension without resuming it, the optional
- * onAbort(error) callback can synchronously release resources. Normal promise
- * rejections resume Python and go through catchFn instead.
+ * returns.
  *
  *     var result = Sk.misceval.tryCatch(asyncFunc, function(err) {
  *       console.log(err);
@@ -1129,7 +1127,7 @@ Sk.exportSymbol("Sk.misceval.chain", Sk.misceval.chain);
  * Because exceptions are returned asynchronously aswell you can't catch them
  * with a try/catch. That's what this function is for.
  */
-Sk.misceval.tryCatch = function (tryFn, catchFn, onAbort) {
+Sk.misceval.tryCatch = function (tryFn, catchFn) {
     var r;
 
     try {
@@ -1140,14 +1138,8 @@ Sk.misceval.tryCatch = function (tryFn, catchFn, onAbort) {
 
     if (r instanceof Sk.misceval.Suspension) {
         var susp = new Sk.misceval.Suspension(undefined, r);
-        if (onAbort) {
-            susp.$onAbort = onAbort;
-        }
         susp.resume = function () {
-            if (onAbort) {
-                susp.$onAbort = undefined;
-            }
-            return Sk.misceval.tryCatch(r.resume, catchFn, onAbort);
+            return Sk.misceval.tryCatch(r.resume, catchFn);
         };
         return susp;
     } else {

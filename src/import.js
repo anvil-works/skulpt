@@ -291,13 +291,38 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                 }
             };
 
+            function abortImport() {
+                // A later run may have replaced sys.modules or its entries.
+                // Remove only our own bindings, without calling Python hooks.
+                setInitializing(false);
+                if (modules.quick$lookup(pyModName) === module) {
+                    modules.pop$item(pyModName);
+                }
+                if (relativeToPackage && relativeToPackage.$d[pyAttrName.$mangled] === module) {
+                    delete relativeToPackage.$d[pyAttrName.$mangled];
+                }
+            }
+
+            function finishModule(result) {
+                if (!(result instanceof Sk.misceval.Suspension)) {
+                    setInitializing(false);
+                    return result;
+                }
+
+                // The host can stop at any pause. Once we resume, tryCatch
+                // handles errors and the next pause gets its own abort hook.
+                const frame = new Sk.misceval.Suspension(undefined, result);
+                frame.$onAbort = abortImport;
+                frame.resume = () => {
+                    frame.$onAbort = undefined;
+                    return finishModule(result.resume());
+                };
+                return frame;
+            }
+
             setInitializing(true);
             return Sk.misceval.tryCatch(
-                () =>
-                    Sk.misceval.chain(modscope(module["$d"]), (rv) => {
-                        setInitializing(false);
-                        return rv;
-                    }),
+                () => finishModule(modscope(module["$d"])),
                 (e) => {
                     try {
                         // don't cache a module if it raised an exception on load
@@ -310,18 +335,6 @@ Sk.importModuleInternal_ = function (name, dumpJS, modname, suppliedPyBody, rela
                     }
                     setInitializing(false);
                     throw e;
-                },
-                () => {
-                    // The host stopped the import. A later run may have replaced
-                    // sys.modules or its entries. Remove only our own bindings,
-                    // without calling Python attribute hooks on the package.
-                    setInitializing(false);
-                    if (modules.quick$lookup(pyModName) === module) {
-                        modules.pop$item(pyModName);
-                    }
-                    if (relativeToPackage && relativeToPackage.$d[pyAttrName.$mangled] === module) {
-                        delete relativeToPackage.$d[pyAttrName.$mangled];
-                    }
                 }
             );
         }, function (modlocs) {

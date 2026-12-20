@@ -2,6 +2,8 @@ const assert = require("assert");
 require("../support/run/require-skulpt").requireSkulpt(false);
 
 const sources = {
+    "./two_pauses.py": "pause()\nrequest()\n",
+    "./recovered.py": "try:\n    request()\nexcept ValueError:\n    recovered = True\n",
     "./page.py": "import layout\nready = layout.ready\n",
     "./pkg/__init__.py": "def load():\n    from . import child\n",
     "./pkg/child.py": "pause()\n",
@@ -65,49 +67,42 @@ async function testReplacedModule() {
 
 async function testHostRejection() {
     const stop = new Error("Stopped on the second pause");
-    const events = [];
-    let rejectPending;
-    const pending = new Promise((resolve, reject) => { rejectPending = reject; });
-    const operation = () => Sk.misceval.tryCatch(
-        () => Sk.misceval.chain(
-            Sk.misceval.promiseToSuspension(Promise.resolve()),
-            () => Sk.misceval.promiseToSuspension(pending)
-        ),
-        () => events.push("caught"),
-        (error) => events.push(error)
-    );
+    Sk.builtins.request = new Sk.builtin.func(() => {
+        // The host stops waiting before the request fails. Skulpt must
+        // still handle the rejection.
+        const pending = new Promise((resolve, reject) => setImmediate(() => reject(new Error("Late failure"))));
+        return Sk.misceval.promiseToSuspension(pending);
+    });
+
+    // The import has already resumed once. Its new frame needs its own hook.
     let pauses = 0;
-    await assert.rejects(Sk.misceval.asyncToPromise(operation, {
+    const load = () => Sk.importModule("two_pauses", false, true);
+    await assert.rejects(Sk.misceval.asyncToPromise(load, {
         "Sk.promise"() {
             if (++pauses === 2) {
                 return Promise.reject(stop);
             }
         },
     }), (error) => error === stop);
-    // The interrupted operation may still fail later. The host never
-    // awaited its promise, so Skulpt must handle the rejection.
-    rejectPending(new Error("Late failure"));
-    assert.deepStrictEqual(events, [stop]);
+    assert.strictEqual(lookup("two_pauses"), undefined);
+}
 
-    // Once resume has started, even an uncaught exception must not also
-    // trigger the abort hook on the same frame.
-    const failure = new Error("Operation failed");
-    const failing = () => Sk.misceval.tryCatch(
-        () => Sk.misceval.promiseToSuspension(Promise.reject(failure)),
-        (error) => {
-            events.push("caught");
-            throw error;
-        },
-        () => events.push("aborted")
+async function testPythonCanCatchRejection() {
+    // A failed request resumes Python, so the module can finish importing.
+    Sk.builtins.request = new Sk.builtin.func(() =>
+        Sk.misceval.promiseToSuspension(Promise.reject(new Sk.builtin.ValueError("Operation failed")))
     );
-    await assert.rejects(Sk.misceval.asyncToPromise(failing), (error) => error === failure);
-    assert.deepStrictEqual(events, [stop, "caught"]);
+    const load = () => Sk.importModule("recovered", false, true);
+    const mod = await Sk.misceval.asyncToPromise(load);
+    assert.strictEqual(mod.$d.recovered, Sk.builtin.bool.true$);
+    assert.strictEqual(lookup("recovered"), mod);
 }
 
 async function run() {
     await testInterruptedImport();
     await testReplacedModule();
     await testHostRejection();
+    await testPythonCanCatchRejection();
 }
 
 run().catch((error) => {
