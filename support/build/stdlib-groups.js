@@ -67,5 +67,5 @@ module.exports = function stdlibGroups(files) {
     for (const name of paths.keys()) {
         groups[name] = filesForImport(name, paths, imports);
     }
-    return { groups, imports };
+    return { groups, imports, paths };
 };

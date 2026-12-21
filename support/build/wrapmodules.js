@@ -1,3 +1,4 @@
+const { createHash } = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { compiler: Compiler } = require("google-closure-compiler");
@@ -205,6 +206,43 @@ const group2Paths = new Set(["src/lib/calendar.js", "src/lib/decimal.js", "src/l
 // Keep typing and dataclasses (with its dependencies) out of the general fallback chunk.
 const group3Paths = new Set(["src/lib/dataclasses.py", "src/lib/copy.py", "src/lib/types.py", "src/lib/typing.js"]);
 
+// The host can include a script after skulpt-stdlib.js at startup or load it
+// when Sk.read first asks for the module. Only Python imports execute the code.
+function writeImportGroups(files) {
+    const { groups, imports, paths } = require("./stdlib-groups")(files);
+    // Skulpt reads a package before asking for its child. Keep each package
+    // together so importing urllib.request costs one download even on a miss.
+    const scripts = {};
+    const filesByScript = {};
+    fs.mkdirSync("dist/skulpt-stdlib", { recursive: true });
+    const packages = new Map();
+    for (const name of Object.keys(groups)) {
+        const root = name.split(".")[0];
+        if (!packages.has(root)) {
+            packages.set(root, []);
+        }
+        packages.get(root).push(name);
+    }
+    for (const members of packages.values()) {
+        const required = new Set(members.flatMap(name => groups[name]));
+        const sources = {};
+        for (const path of [...required].sort()) {
+            sources[path] = files[path];
+        }
+        const script = `Object.assign(Sk.builtinFiles.files, ${JSON.stringify(sources)});\n`;
+        const hash = createHash("sha256").update(script).digest("hex");
+        const src = `skulpt-stdlib/${hash}.js`;
+        fs.writeFileSync("dist/" + src, script);
+        filesByScript[src] = Object.keys(sources);
+        // Sk.read uses the exact path. A stub can share a module name with
+        // a real implementation (e.g. fractions.py and fractions.js).
+        for (const name of members) {
+            scripts[name] = { path: paths.get(name), src };
+        }
+    }
+    fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify({ groups, imports, scripts, filesByScript }, null, 2) + "\n");
+}
+
 function loadSkulptFastSlow(ret, name, outfile) {
     const retFiles = ret.files;
     const fastFiles = {};
@@ -229,9 +267,7 @@ function loadSkulptFastSlow(ret, name, outfile) {
             fastFiles[filename] = 4;
         }
     }
-    // The numbered chunks hold the sources. The catalogue groups paths by Python import.
-    const catalogue = require("./stdlib-groups")({ ...group1, ...group2, ...group3, ...slowFiles });
-    fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify(catalogue, null, 2) + "\n", "utf8");
+    writeImportGroups({ ...group1, ...group2, ...group3, ...slowFiles });
     const contents = "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}";
     fs.writeFileSync(outfile, contents, "utf8");
     fs.writeFileSync("dist/skulpt-stdlib-1.json", JSON.stringify(group1, null, 2), "utf8");
