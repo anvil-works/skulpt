@@ -17,4 +17,4 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build:variants
-      - run: npm test && npm run test:modern
+      - run: npm run test:all
