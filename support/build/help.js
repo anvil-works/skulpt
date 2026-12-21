@@ -17,7 +17,7 @@ var commands = {
     "run profile <py2|py3> <pyfile>": "Run pyfile using either Python 2 (py2) or Python 3 (py3) with the profiler on.  Will report the profiling results to the console. You need to build the optimized Skulpt (" + chalk.green("npm run build") + ") first."
 };
 
-for (command in commands) {
+for (const command in commands) {
     console.log(chalk.green("npm " + command));
     console.log("\t" + commands[command]);
     console.log("");
