@@ -12,6 +12,7 @@ permissions:
 concurrency:
   group: ${{ !contains(github.ref_name, '-') && 'npm-publish-latest' || format('npm-publish-{0}', github.ref) }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -272,6 +273,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
           EXPECTED_SHA: ${{ github.sha }}
+          PACKAGE_NAME: ${{ needs.build.outputs.package_name }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}" --jq '.sha')
@@ -283,9 +286,34 @@ jobs:
             echo "GitHub Release $TAG_NAME already exists."
             exit 0
           fi
+          dist_tags=$(npm view "${PACKAGE_NAME}" dist-tags --json --registry https://registry.npmjs.org)
+          latest_flag=$(node -e '
+            const distTags = JSON.parse(process.argv[1]);
+            const next = process.argv[2];
+            const current = distTags.latest;
+            if (!current) {
+              console.log("--latest");
+              process.exit(0);
+            }
+            const re = /^(\d+)\.(\d+)\.(\d+)$/;
+            const a = next.match(re);
+            const b = current.match(re);
+            if (!a || !b) {
+              console.error(`Unexpected semver comparing next=${next} against latest=${current}`);
+              process.exit(1);
+            }
+            const [, aMaj, aMin, aPat] = a.map(Number);
+            const [, bMaj, bMin, bPat] = b.map(Number);
+            const isAtLeastLatest =
+              aMaj > bMaj ||
+              (aMaj === bMaj && aMin > bMin) ||
+              (aMaj === bMaj && aMin === bMin && aPat >= bPat);
+            console.log(isAtLeastLatest ? "--latest" : "--latest=false");
+          ' "$dist_tags" "$VERSION")
           gh release create "$TAG_NAME" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$EXPECTED_SHA" \
             --title "$TAG_NAME" \
             --verify-tag \
             --generate-notes \
-            --latest
+            "$latest_flag"
