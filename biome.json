@@ -10,7 +10,9 @@
             "src/**/*.js",
             "support/polyfills/**/*.js",
             "support/build/**/*.js",
-            "rslib.config.mjs"
+            "rslib.config.mjs",
+            "rstest.config.mjs",
+            "test/rstest/**/*.js"
         ],
         "ignoreUnknown": true
     },
