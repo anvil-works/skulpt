@@ -2,10 +2,8 @@ const chalk = require('chalk');
 
 var commands = {
     "run help": "Help on all " + chalk.green("npm") + " commands.",
-    "run build": "Production, optimized build. (Output language: ECMASCRIPT_2018; targets ES2020+ omit JSBI and Unicode fallback tables)\n\n\tSelect an arbitrary output language with " + chalk.green("npm run build -- --env.languageOut=<language>") + "\n\twhere <language> is an output language supported by the closure compiler",
-    "run build-es3": "Production, optimized build. (Output language: ECMASCRIPT3)",
-    "run build-es5": "Production, optimized build. (Output language: ECMASCRIPT5)",
-    "run build-es19": "Production, optimized build. (Output language: ECMASCRIPT_2019)",
+    "run build": "Production, optimized build. (Output language: ECMASCRIPT_2018; targets ES2020+ omit JSBI and Unicode fallback tables)\n\n\tBuild the ES2020+ native-only variant with " + chalk.green("npm run build:es2020") + "\n\tor select a target via " + chalk.green("SKULPT_LANGUAGE_OUT=<target> npm run build"),
+    "run build:es2020": "Production, optimized ES2020 native-only build (omits JSBI and Unicode fallback tables)",
     "run devbuild": "Development, unoptimized build",
     "run watch": "Development, unoptimized build, which will automatically be rebuilt when there are any source changes.",
     "run dist": "Prepare the distribution: build the optimized Skulpt, run all tests, build docs.",

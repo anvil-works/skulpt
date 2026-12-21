@@ -1,64 +1,5 @@
 const fs = require("fs");
 const path = require("path");
-const { compiler: Compiler } = require("google-closure-compiler");
-
-const cacheDir = path.join("support", "tmp", ".wrapmodules");
-
-function ensureCacheDir() {
-    if (!fs.existsSync(cacheDir)) {
-        fs.mkdirSync(cacheDir, { recursive: true });
-    }
-}
-
-function getCachePath(fullname) {
-    const relativePath = path.relative(".", fullname);
-    const safeName = relativePath.replace(/[\\/]/g, "__");
-    return path.join(cacheDir, `${safeName}.json`);
-}
-
-function readCache(fullname, ext, stat, options) {
-    ensureCacheDir();
-    const cachePath = getCachePath(fullname);
-    if (!fs.existsSync(cachePath)) {
-        return null;
-    }
-
-    try {
-        const data = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-        const kind = options.production && ext === ".js" ? "compiled" : "raw";
-        if (data.kind !== kind) {
-            return null;
-        }
-        if (data.mtimeMs !== stat.mtimeMs || data.size !== stat.size) {
-            return null;
-        }
-        if (kind === "compiled" && data.languageOut !== options.languageOut) {
-            return null;
-        }
-
-        return data.contents;
-    } catch {
-        return null;
-    }
-}
-
-function writeCache(fullname, ext, stat, options, contents) {
-    ensureCacheDir();
-    const cachePath = getCachePath(fullname);
-    const kind = options.production && ext === ".js" ? "compiled" : "raw";
-    const data = {
-        contents,
-        kind,
-        mtimeMs: stat.mtimeMs,
-        size: stat.size,
-    };
-
-    if (kind === "compiled") {
-        data.languageOut = options.languageOut;
-    }
-
-    fs.writeFileSync(cachePath, JSON.stringify(data), "utf8");
-}
 
 /**
  * If this optional file exists in the top level directory, it will be
@@ -79,101 +20,68 @@ function writeCache(fullname, ext, stat, options, contents) {
  * distribution.
  */
 const excludeFileName = "libexcludes.json";
-let js_bytes = 0;
+
+async function transformStdlibJs(contents, filename, syntax, swc) {
+    const ecma = syntax === "es5" ? 5 : Number(syntax.slice(2));
+    const result = await swc.transform(contents, {
+        filename,
+        isModule: false,
+        sourceMaps: false,
+        minify: true,
+        jsc: {
+            parser: { syntax: "ecmascript" },
+            target: syntax,
+            minify: {
+                compress: {
+                    ecma,
+                    keep_classnames: true,
+                    keep_fnames: true,
+                    drop_debugger: false,
+                    typeofs: false,
+                },
+                mangle: {
+                    topLevel: false,
+                    keep_classnames: true,
+                    keep_fnames: true,
+                    safari10: true,
+                },
+                format: { ecma },
+            },
+        },
+    });
+    return result.code;
+}
 
 async function processDirectories(dirs, exts, ret, options) {
-    const { production = false, languageOut, excludes = [], recursive = false } = options;
-    const cacheOptions = { production, languageOut };
-    for (let dir of dirs) {
-        let files = fs.readdirSync(dir);
+    const { production = false, syntax = "es2018", swc, excludes = [], recursive = false } = options;
 
-        for (let file of files) {
-            let fullname = dir + "/" + file;
-            if (!excludes.includes(fullname)) {
-                let stat = fs.statSync(fullname);
+    await Promise.all(
+        dirs.map(async (dir) => {
+            const files = fs.readdirSync(dir);
 
-                if (recursive && stat.isDirectory()) {
-                    await processDirectories([fullname], exts, ret, options);
-                } else if (stat.isFile()) {
-                    let ext = path.extname(file);
-                    if (exts.includes(ext)) {
-                        const cached = readCache(fullname, ext, stat, cacheOptions);
-                        if (cached !== null) {
-                            const kb = Math.round(Buffer.byteLength(cached, "utf8") / 1000);
-                            console.log(`[wrapmodules] using cache for ${path.relative(".", fullname)} (${kb} kb)`);
-                            ret.files[fullname] = cached;
-                            if (production && ext === ".js") {
-                                js_bytes += kb;
+            await Promise.all(
+                files.map(async (file) => {
+                    const fullname = dir + "/" + file;
+                    if (!excludes.includes(fullname)) {
+                        const stat = fs.statSync(fullname);
+
+                        if (recursive && stat.isDirectory()) {
+                            await processDirectories([fullname], exts, ret, options);
+                        } else if (stat.isFile()) {
+                            const ext = path.extname(file);
+                            if (exts.includes(ext)) {
+                                let contents = fs.readFileSync(fullname, "utf8");
+                                if (production && ext === ".js") {
+                                    contents = await transformStdlibJs(contents, fullname, syntax, swc);
+                                }
+                                ret.files[fullname] = contents;
                             }
-                            continue;
-                        }
-
-                        if (production && ext === ".js") {
-                            console.log(`Compiling ${fullname}...`);
-
-                            // STANDARD
-                            opts = {
-                                language_in: "ECMASCRIPT_NEXT",
-                                language_out: languageOut,
-                                source_map_include_content: true,
-                            };
-
-                            Object.assign(opts, {
-                                js: fullname,
-                                jscomp_error: [
-                                    "accessControls",
-                                    "checkRegExp",
-                                    "checkVars" /*'checkTypes',*/,
-                                    "invalidCasts",
-                                    "missingProperties",
-                                    "nonStandardJsDocs",
-                                    "strictModuleDepCheck",
-                                    "undefinedVars",
-                                    "unknownDefines",
-                                    "visibility",
-                                ],
-                                jscomp_off: ["deprecated", "uselessCode", "suspiciousCode", "checkTypes"],
-                                languageOut,
-                                externs: "support/externs/sk.js",
-
-                                // https://stackoverflow.com/questions/43807412/shared-polyfills-in-google-closure-compiler#43835873
-                                rewritePolyfills: false,
-                                // injectLibraries: false, // This will prevent use of async/await. Removing this will allow async/await, but will include all the necessary polyfills at the top of every file that needs them.
-
-                                // useful for debugging
-                                // warningLevel: "QUIET",
-                                // formatting: 'PRETTY_PRINT',
-                                // debug: true,
-                                // renaming: false
-                            });
-
-                            const compiler = new Compiler(opts);
-
-                            let contents = await new Promise((resolve, reject) => {
-                                compiler.run((exitCode, stdOut, stdErr) => {
-                                    if (exitCode === 0) {
-                                        resolve(stdOut);
-                                    } else {
-                                        reject(stdErr);
-                                    }
-                                });
-                            });
-                            const kb = Math.round(Buffer.byteLength(contents, "utf8") / 1000);
-                            console.log(`${kb} kb`);
-                            js_bytes += kb;
-
-                            ret.files[fullname] = contents;
-                            writeCache(fullname, ext, stat, cacheOptions, contents);
-                        } else {
-                            const contents = fs.readFileSync(fullname, "utf8");
-                            ret.files[fullname] = contents;
-                            writeCache(fullname, ext, stat, cacheOptions, contents);
                         }
                     }
-                }
-            }
-        }
-    }
+                })
+            );
+        })
+    );
 }
 
 // DatePicker's synchronous property setters and DOM callbacks use locale-aware strptime.
@@ -205,14 +113,22 @@ const group2Paths = new Set(["src/lib/calendar.js", "src/lib/decimal.js", "src/l
 // Keep typing and dataclasses (with its dependencies) out of the general fallback chunk.
 const group3Paths = new Set(["src/lib/dataclasses.py", "src/lib/copy.py", "src/lib/types.py", "src/lib/typing.js"]);
 
-function loadSkulptFastSlow(ret, name, outfile) {
+function writeSortedJsonFile(outfile, name, files) {
+    const sortedFiles = {};
+    for (const filename of Object.keys(files).sort()) {
+        sortedFiles[filename] = files[filename];
+    }
+    fs.writeFileSync(outfile, "Sk." + name + "=" + JSON.stringify({ files: sortedFiles }, null, 2), "utf8");
+}
+
+function writeChunkedStdlib(ret, name, distDir) {
     const retFiles = ret.files;
     const fastFiles = {};
     const group1 = {};
     const group2 = {};
     const group3 = {};
     const slowFiles = {};
-    for (let filename in retFiles) {
+    for (const filename of Object.keys(retFiles).sort()) {
         if (group0Paths.has(filename)) {
             fastFiles[filename] = retFiles[filename];
         } else if (group1Paths.has(filename)) {
@@ -229,12 +145,11 @@ function loadSkulptFastSlow(ret, name, outfile) {
             fastFiles[filename] = 4;
         }
     }
-    const contents = "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}";
-    fs.writeFileSync(outfile, contents, "utf8");
-    fs.writeFileSync("dist/skulpt-stdlib-1.json", JSON.stringify(group1, null, 2), "utf8");
-    fs.writeFileSync("dist/skulpt-stdlib-2.json", JSON.stringify(group2, null, 2), "utf8");
-    fs.writeFileSync("dist/skulpt-stdlib-3.json", JSON.stringify(group3, null, 2), "utf8");
-    fs.writeFileSync("dist/skulpt-stdlib-4.json", JSON.stringify(slowFiles, null, 2), "utf8");
+    fs.writeFileSync(path.join(distDir, "skulpt-stdlib.js"), "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}", "utf8");
+    fs.writeFileSync(path.join(distDir, "skulpt-stdlib-1.json"), JSON.stringify(group1, null, 2), "utf8");
+    fs.writeFileSync(path.join(distDir, "skulpt-stdlib-2.json"), JSON.stringify(group2, null, 2), "utf8");
+    fs.writeFileSync(path.join(distDir, "skulpt-stdlib-3.json"), JSON.stringify(group3, null, 2), "utf8");
+    fs.writeFileSync(path.join(distDir, "skulpt-stdlib-4.json"), JSON.stringify(slowFiles, null, 2), "utf8");
 }
 
 async function buildJsonFile(name, dirs, exts, outfile, options) {
@@ -242,87 +157,57 @@ async function buildJsonFile(name, dirs, exts, outfile, options) {
     const ret = { files: {} };
 
     await processDirectories(dirs, exts, ret, options);
+    writeSortedJsonFile(outfile, name, ret.files);
+}
 
-    if (outfile.startsWith("dist") && options.production) {
-        loadSkulptFastSlow(ret, name, outfile);
+async function packageStdlib({ distDir = "dist", production = false, syntax = "es2018", swc } = {}) {
+    if (production && !swc) {
+        throw new Error("An SWC compiler instance is required for production stdlib packaging");
+    }
+    const excludes = fs.existsSync(excludeFileName) ? JSON.parse(fs.readFileSync(excludeFileName, "utf8")) : [];
+    const ret = { files: {} };
+
+    await processDirectories(["src/builtin", "src/lib"], [".js", ".py"], ret, {
+        recursive: true,
+        excludes,
+        production,
+        syntax,
+        swc,
+    });
+
+    if (production) {
+        writeChunkedStdlib(ret, "builtinFiles", distDir);
+        const outputs = [
+            ["std-lib", "skulpt-stdlib.js"],
+            ["group-1", "skulpt-stdlib-1.json"],
+            ["group-2", "skulpt-stdlib-2.json"],
+            ["group-3", "skulpt-stdlib-3.json"],
+            ["group-4", "skulpt-stdlib-4.json"],
+        ];
+        for (const [label, file] of outputs) {
+            const stat = fs.statSync(path.join(distDir, file));
+            console.log(`${label} size: ${Math.round(stat.size / 1000)} kb`);
+        }
     } else {
-        fs.writeFileSync(outfile, "Sk." + name + "=" + JSON.stringify(ret, null, 2), "utf8");
+        writeSortedJsonFile(path.join(distDir, "skulpt-stdlib.js"), "builtinFiles", ret.files);
     }
 }
 
 async function main() {
-    if (process.argv.includes("stdlib")) {
-        let excludes = [];
-        if (fs.existsSync(excludeFileName)) {
-            excludes = JSON.parse(fs.readFileSync(excludeFileName));
-        }
-
-        const production = process.argv.includes("prod");
-        const langMatch = process.env.npm_lifecycle_script.match(/languageOut=(?<lang>\w+)/);
-        const languageOut = (langMatch && langMatch.groups.lang) || "ECMASCRIPT_2015";
-        console.log(languageOut);
-
-        const opts = {
-            recursive: true,
-            excludes: excludes,
-            production,
-            languageOut,
-        };
-
-        await buildJsonFile("builtinFiles", ["src/builtin", "src/lib"], [".js", ".py"], "dist/skulpt-stdlib.js", opts);
-        let stat = fs.statSync("dist/skulpt-stdlib.js");
-
-        if (production) {
-            updateConstructorNames();
-            console.log(`\nstd-lib size: ${Math.round(stat.size / 1000)} kb`);
-            stat = fs.statSync("dist/skulpt-stdlib-1.json");
-            console.log(`\ngroup-1 size: ${Math.round(stat.size / 1000)} kb`);
-            stat = fs.statSync("dist/skulpt-stdlib-2.json");
-            console.log(`\ngroup-2 size: ${Math.round(stat.size / 1000)} kb`);
-        }
-    } else if (process.argv.includes("unit2")) {
-        if (!fs.existsSync("support/tmp")) {
-            fs.mkdirSync("support/tmp");
-        }
-        buildJsonFile("unit2", ["test/unit"], [".py"], "support/tmp/unit2.js", { recursive: true });
+    if (process.argv.includes("unit2")) {
+        fs.mkdirSync("support/tmp", { recursive: true });
+        await buildJsonFile("unit2", ["test/unit"], [".py"], "support/tmp/unit2.js", { recursive: true });
     } else if (process.argv.includes("unit3")) {
-        if (!fs.existsSync("support/tmp")) {
-            fs.mkdirSync("support/tmp");
-        }
-        buildJsonFile("unit3", ["test/unit3"], [".py"], "support/tmp/unit3.js");
+        fs.mkdirSync("support/tmp", { recursive: true });
+        await buildJsonFile("unit3", ["test/unit3"], [".py"], "support/tmp/unit3.js");
     }
 }
 
-main().catch((e) => {
-    console.error(e);
-});
-
-/**
- *
- * \.([\w]+)=Sk\.abstr\.build(Native|Iterator)Class\("([\w]+)",\{constructor:function\(
- *
- * .$1=Sk.abstr.build$2Class("$3",{constructor:function $1(
- */
-
-function updateConstructorNames() {
-    try {
-        const minFile = "dist/skulpt.min.js";
-        fs.readFile(minFile, "utf8", (err, data) => {
-            if (err) {
-                return console.error(err);
-            }
-            const result = data.replace(
-                /\.([\w]+)=Sk\.abstr\.build(Native|Iterator)Class\("([\w]+)",\{constructor:function\(/g,
-                '.$1=Sk.abstr.build$2Class("$3",{constructor:function $1('
-            );
-
-            fs.writeFile(minFile, result, "utf8", function (err) {
-                if (err) {
-                    return console.log(err);
-                }
-            });
-        });
-    } catch (e) {
+if (require.main === module) {
+    main().catch((e) => {
         console.error(e);
-    }
+        process.exit(1);
+    });
 }
+
+module.exports = { packageStdlib };
