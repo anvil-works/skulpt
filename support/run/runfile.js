@@ -11,8 +11,6 @@ function run (python3, opt, filename) {
 	process.exit(1);
     }
 
-    Sk.js_beautify = require('js-beautify').js;
-
     var pyver, starttime, endtime, elapsed;
     var input = fs.readFileSync(filename, "utf8");
 

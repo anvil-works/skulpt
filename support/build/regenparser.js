@@ -1,15 +1,15 @@
-const path = require('path');
-const shell = require('shelljs');
+const fs = require("fs");
+const path = require("path");
+const { execFileSync } = require("child_process");
 
-var filepath;
+const root = path.resolve(__dirname, "..", "..");
+fs.mkdirSync(path.join(root, "gen"), { recursive: true });
 
-if (!shell.test("-e", "gen")) {
-    shell.mkdir("gen");
-}
-
-shell.cd(path.resolve("src", "pgen", "parser"));
-filepath = path.resolve("..", "..", "..", "gen", "parse_tables.js");
-shell.exec("python main.py " + filepath);
-shell.cd(path.resolve("..", "ast"));
-filepath = path.resolve("..", "..", "..", "gen", "astnodes.js");
-shell.exec("python asdl_js.py Python.asdl " + filepath);
+execFileSync("python", ["main.py", path.join(root, "gen", "parse_tables.js")], {
+    cwd: path.join(root, "src", "pgen", "parser"),
+    stdio: "inherit",
+});
+execFileSync("python", ["asdl_js.py", "Python.asdl", path.join(root, "gen", "astnodes.js")], {
+    cwd: path.join(root, "src", "pgen", "ast"),
+    stdio: "inherit",
+});
