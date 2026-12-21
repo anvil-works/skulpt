@@ -13,7 +13,7 @@
     "prebtest": "node support/build/wrapmodules.js unit2 && node support/build/wrapmodules.js unit3",
     "btest": "node support/run/brun.js -t",
     "doc": "echo 'Building Documentation in docs/ProgMan' && jsdoc -c jsdoc.json HACKING.md",
-    "dist": "npm run build && npm run test && npm run doc && node support/build/copy2docs.js",
+    "dist": "pnpm run build && pnpm run test && pnpm run doc && node support/build/copy2docs.js",
     "repl": "node repl/repl.js",
     "lint": "biome lint",
     "format:check": "biome format",
@@ -28,7 +28,7 @@
     "start": "node support/run/runfile.js",
     "profile": "node --prof --no-logfile-per-isolate --log-internal-timer-events support/run/runfile.js -o",
     "postprofile": "node --prof-process v8.log",
-    "build:variants": "npm run build && npm run build:modern",
+    "build:variants": "pnpm run build && pnpm run build:modern",
     "build:modern": "rslib build --lib modern",
     "test:modern": "node test/run-tests.js modern"
   },
@@ -45,6 +45,7 @@
   },
   "license": "MIT",
   "private": true,
+  "packageManager": "pnpm@12.30.1",
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@rslib/core": "^1.1.3",
