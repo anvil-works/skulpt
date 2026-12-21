@@ -13,10 +13,11 @@ var Sk = { // jshint ignore:line
  * Global object no matter where we're running
  */
 Sk.global =
+    typeof globalThis !== "undefined" ? globalThis : // jshint ignore:line
     typeof global !== "undefined" ? global : // jshint ignore:line
     typeof self !== "undefined" ? self : // jshint ignore:line
     typeof window !== "undefined" ? window : // jshint ignore:line
-    {};
+    (function () { return this; })() || {};
 
 /**
  * Export "object" to global namespace as "name".
