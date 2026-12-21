@@ -1,9 +1,8 @@
-const path = require('path');
-const shell = require('shelljs');
+const fs = require("fs");
+const path = require("path");
 
-shell.cp(path.resolve(__dirname, "..", "..", "dist", "skulpt.min.js"),
-	 path.resolve(__dirname, "..", "..", "doc", "static", ""));
-shell.cp(path.resolve(__dirname, "..", "..", "dist", "skulpt-stdlib.js"),
-	 path.resolve(__dirname, "..", "..", "doc", "static", ""));
-shell.cp(path.resolve(__dirname, "..", "..", "dist", "debugger.js"),
-	 path.resolve(__dirname, "..", "..", "doc", "static", "debugger", ""));
+const root = path.resolve(__dirname, "..", "..");
+fs.mkdirSync(path.join(root, "doc", "static", "debugger"), { recursive: true });
+fs.copyFileSync(path.join(root, "dist", "skulpt.min.js"), path.join(root, "doc", "static", "skulpt.min.js"));
+fs.copyFileSync(path.join(root, "dist", "skulpt-stdlib.js"), path.join(root, "doc", "static", "skulpt-stdlib.js"));
+fs.copyFileSync(path.join(root, "dist", "debugger.js"), path.join(root, "doc", "static", "debugger", "debugger.js"));

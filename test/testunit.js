@@ -13,8 +13,6 @@ function test (python3, opt, moduleSuffixes, core = undefined) {
         process.exit(1);
     }
 
-    Sk.js_beautify = require('js-beautify').js;
-
     // Setup for appropriate Python version
     var dir, pyver;
 
