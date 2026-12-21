@@ -1,6 +1,5 @@
-const fs = require('fs');
-const path = require('path');
-const { minify } = require('terser');
+const fs = require("fs");
+const path = require("path");
 
 /**
  * If this optional file exists in the top level directory, it will be
@@ -22,112 +21,112 @@ const { minify } = require('terser');
  */
 const excludeFileName = "libexcludes.json";
 
-async function processDirectories(dirs, recursive, exts, ret, minifyjs, excludes) {
-    await Promise.all(dirs.map(async (dir) => {
-        let files = fs.readdirSync(dir);
+async function transformStdlibJs(contents, filename, syntax, swc) {
+    const ecma = syntax === "es5" ? 5 : Number(syntax.slice(2));
+    const result = await swc.transform(contents, {
+        filename,
+        isModule: false,
+        sourceMaps: false,
+        minify: true,
+        jsc: {
+            parser: { syntax: "ecmascript" },
+            target: syntax,
+            minify: {
+                compress: {
+                    ecma,
+                    keep_classnames: true,
+                    keep_fnames: true,
+                    drop_debugger: false,
+                    typeofs: false,
+                },
+                mangle: {
+                    topLevel: false,
+                    keep_classnames: true,
+                    keep_fnames: true,
+                    safari10: true,
+                },
+                format: { ecma },
+            },
+        },
+    });
+    return result.code;
+}
 
-        await Promise.all(files.map(async (file) => {
-            let fullname = dir + '/' + file;
+async function processDirectories(dirs, exts, ret, options) {
+    const { minifyjs = false, syntax = "es2018", swc, excludes = [], recursive = false } = options;
 
-            if (!excludes.includes(fullname)) {
-                let stat = fs.statSync(fullname)
+    await Promise.all(
+        dirs.map(async (dir) => {
+            const files = fs.readdirSync(dir);
 
-                if (recursive && stat.isDirectory()) {
-                    await processDirectories([fullname], recursive, exts, ret, minifyjs, excludes);
-                } else if (stat.isFile()) {
-                    let ext = path.extname(file);
-                    if (exts.includes(ext)) {
-                        let contents = fs.readFileSync(fullname, 'utf8');
-                        if (minifyjs && (ext == ".js")) {
-                            let result = await minify(contents, {
-                                compress: {
-                                    keep_classnames: true,
-                                    keep_fnames: true,
-                                    drop_debugger: false,
-                                    typeofs: false,
-                                },
-                                mangle: {
-                                    keep_classnames: true,
-                                    keep_fnames: true,
-                                    safari10: true,
-                                },
-                            });
-                            contents = result.code;
+            await Promise.all(
+                files.map(async (file) => {
+                    const fullname = dir + "/" + file;
+                    if (!excludes.includes(fullname)) {
+                        const stat = fs.statSync(fullname);
+
+                        if (recursive && stat.isDirectory()) {
+                            await processDirectories([fullname], exts, ret, options);
+                        } else if (stat.isFile()) {
+                            const ext = path.extname(file);
+                            if (exts.includes(ext)) {
+                                let contents = fs.readFileSync(fullname, "utf8");
+                                if (minifyjs && ext === ".js") {
+                                    contents = await transformStdlibJs(contents, fullname, syntax, swc);
+                                }
+                                ret.files[fullname] = contents;
+                            }
                         }
-                        ret.files[fullname] = contents;
                     }
-                }
-            }
-        }));
-    }));
-};
-
+                })
+            );
+        })
+    );
+}
 
 async function buildJsonFile(name, dirs, exts, outfile, options) {
     options = options || {};
-    let recursive = options.recursive || false;
-    let minifyjs = options.minifyjs || false;
-    let excludes = options.excludes || [];
-    let dir, file;
-    let ret = {};
+    const ret = { files: {} };
 
-    ret.files = {};
+    await processDirectories(dirs, exts, ret, options);
 
-    await processDirectories(dirs, recursive, exts, ret, minifyjs, excludes);
-
-    let contents = "Sk." + name + "=" + JSON.stringify(ret);
-    fs.writeFileSync(outfile, contents, 'utf8');
+    const sortedFiles = {};
+    for (const filename of Object.keys(ret.files).sort()) {
+        sortedFiles[filename] = ret.files[filename];
+    }
+    fs.writeFileSync(outfile, "Sk." + name + "=" + JSON.stringify({ files: sortedFiles }), "utf8");
     console.log("Updated " + outfile + ".");
 }
 
-async function main() {
-    if (process.argv.includes("internal")) {
-        // await buildJsonFile("internalPy", ["src"], [".py"], "src/internalpython.js");
-    } else if (process.argv.includes("builtin")) {
-        let excludes = [];
-        if (fs.existsSync(excludeFileName)) {
-            excludes = JSON.parse(fs.readFileSync(excludeFileName));
-        }
-        let opts = {
-            recursive: true,
-            minifyjs: true,
-            excludes: excludes
-        };
+async function packageStdlib({ distDir = "dist", syntax = "es2018", swc } = {}) {
+    if (!swc) {
+        throw new Error("An SWC compiler instance is required for stdlib packaging");
+    }
+    const excludes = fs.existsSync(excludeFileName) ? JSON.parse(fs.readFileSync(excludeFileName, "utf8")) : [];
+    await buildJsonFile("builtinFiles", ["src/builtin", "src/lib"], [".js", ".py"], path.join(distDir, "skulpt-stdlib.js"), {
+        recursive: true,
+        minifyjs: true,
+        excludes,
+        swc,
+        syntax,
+    });
+}
 
-        await buildJsonFile(
-            "builtinFiles",
-            ["src/builtin", "src/lib"],
-            [".js", ".py"],
-            "dist/skulpt-stdlib.js",
-            opts
-        );
-    } else if (process.argv.includes("unit2")) {
-        if (!fs.existsSync("support/tmp")) {
-            fs.mkdirSync("support/tmp");
-        }
-        await buildJsonFile(
-            "unit2",
-            ["test/unit"],
-            [".py"],
-            "support/tmp/unit2.js",
-            { recursive: true }
-        );
+async function main() {
+    if (process.argv.includes("unit2")) {
+        fs.mkdirSync("support/tmp", { recursive: true });
+        await buildJsonFile("unit2", ["test/unit"], [".py"], "support/tmp/unit2.js", { recursive: true });
     } else if (process.argv.includes("unit3")) {
-        if (!fs.existsSync("support/tmp")) {
-            fs.mkdirSync("support/tmp");
-        }
-        await buildJsonFile(
-            "unit3",
-            ["test/unit3"],
-            [".py"],
-            "support/tmp/unit3.js"
-        );
+        fs.mkdirSync("support/tmp", { recursive: true });
+        await buildJsonFile("unit3", ["test/unit3"], [".py"], "support/tmp/unit3.js");
     }
 }
 
-main().then(() => {
-    console.log("wrapmodules done");
-}).catch((err) => {
-    console.log("wrapmodules FAILED");
-    console.log(err);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+}
+
+module.exports = { packageStdlib };

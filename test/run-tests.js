@@ -1,4 +1,6 @@
+const path = require("path");
 const { spawnSync } = require("child_process");
+const rslib = path.join(path.dirname(require.resolve("@rslib/core/package.json")), "bin/rslib.js");
 
 function run(...args) {
     const result = spawnSync(process.execPath, args, { stdio: "inherit" });
@@ -40,10 +42,9 @@ function runUnicodeFallbackTests() {
 }
 
 function runRuntimeTests() {
-    const webpack = require.resolve("webpack/bin/webpack.js");
     const outputDir = "support/tmp/runtime-test";
-    for (const mode of ["production", "development"]) {
-        run(webpack, "--mode", mode, "--output-path", `${outputDir}/${mode}`);
+    for (const [lib, subdir] of [["prod", "production"], ["dev", "development"]]) {
+        run(rslib, "build", "--lib", lib, "--dist-path", `${outputDir}/${subdir}`);
     }
 
     const productionCore = `${outputDir}/production/skulpt.min.js`;
@@ -59,9 +60,8 @@ function runModernTests() {
     run("test/build-variants.js");
     const productionCore = "dist/modern/skulpt.modern.min.js";
     run("test/testunit.js", "--python3", "--core", productionCore);
-    const webpack = require.resolve("webpack/bin/webpack.js");
     const outputDir = "support/tmp/modern-runtime-test";
-    run(webpack, "--mode", "development", "--env.nativeOnly", "--output-path", outputDir);
+    run(rslib, "build", "--lib", "modern-dev", "--dist-path", outputDir);
     for (const coreFile of [productionCore, `${outputDir}/skulpt.modern.js`]) {
         run("--allow-natives-syntax", "test/v8-properties.js", coreFile);
     }
