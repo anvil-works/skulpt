@@ -35,6 +35,7 @@ function main() {
     runNode(webpackBin, "--mode", "production");
     runNode("support/build/wrapmodules.js", "builtin");
 
+    // Build the dev bundle in a temp dir because webpack's CleanWebpackPlugin wipes dist/.
     fs.rmSync(devOutputDir, { recursive: true, force: true });
     try {
         runNode(webpackBin, "--mode", "development", "--output-path", devOutputDir);
@@ -60,4 +61,10 @@ function main() {
     }
 }
 
-main();
+module.exports = {
+    EXPECTED_DIST_FILES,
+};
+
+if (require.main === module) {
+    main();
+}
