@@ -1,3 +1,4 @@
+const { stdlibGroups } = require("./stdlib-groups");
 const fs = require("fs");
 const path = require("path");
 const { compiler: Compiler } = require("google-closure-compiler");
@@ -205,9 +206,10 @@ const group2Paths = new Set(["src/lib/calendar.js", "src/lib/decimal.js", "src/l
 // Keep typing and dataclasses (with its dependencies) out of the general fallback chunk.
 const group3Paths = new Set(["src/lib/dataclasses.py", "src/lib/copy.py", "src/lib/types.py", "src/lib/typing.js"]);
 
-function loadSkulptFastSlow(ret, name, outfile) {
+async function loadSkulptFastSlow(ret, name, outfile) {
     const retFiles = ret.files;
     const fastFiles = {};
+    const coreFiles = {};
     const group1 = {};
     const group2 = {};
     const group3 = {};
@@ -215,6 +217,7 @@ function loadSkulptFastSlow(ret, name, outfile) {
     for (let filename in retFiles) {
         if (group0Paths.has(filename)) {
             fastFiles[filename] = retFiles[filename];
+            coreFiles[filename] = retFiles[filename];
         } else if (group1Paths.has(filename)) {
             group1[filename] = retFiles[filename];
             fastFiles[filename] = 1;
@@ -229,6 +232,8 @@ function loadSkulptFastSlow(ret, name, outfile) {
             fastFiles[filename] = 4;
         }
     }
+    const catalogue = await stdlibGroups({ ...group1, ...group2, ...group3, ...slowFiles }, coreFiles);
+    fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify(catalogue, null, 2) + "\n", "utf8");
     const contents = "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}";
     fs.writeFileSync(outfile, contents, "utf8");
     fs.writeFileSync("dist/skulpt-stdlib-1.json", JSON.stringify(group1, null, 2), "utf8");
@@ -244,7 +249,7 @@ async function buildJsonFile(name, dirs, exts, outfile, options) {
     await processDirectories(dirs, exts, ret, options);
 
     if (outfile.startsWith("dist") && options.production) {
-        loadSkulptFastSlow(ret, name, outfile);
+        await loadSkulptFastSlow(ret, name, outfile);
     } else {
         fs.writeFileSync(outfile, "Sk." + name + "=" + JSON.stringify(ret, null, 2), "utf8");
     }
@@ -295,6 +300,7 @@ async function main() {
 
 main().catch((e) => {
     console.error(e);
+    process.exitCode = 1;
 });
 
 /**
