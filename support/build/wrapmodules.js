@@ -1,3 +1,4 @@
+const { stdlibGroups } = require("./stdlib-groups");
 const { createHash } = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -209,7 +210,7 @@ const group3Paths = new Set(["src/lib/dataclasses.py", "src/lib/copy.py", "src/l
 // The host can include a script after skulpt-stdlib.js at startup or load it
 // when Sk.read first asks for the module. Only Python imports execute the code.
 async function writeImportGroups(coreFiles, files) {
-    const { groups, paths } = await require("./stdlib-groups")(files, coreFiles);
+    const { groups, paths } = await stdlibGroups(files, coreFiles);
     // Skulpt reads a package before asking for its child. Keep each package
     // together so importing urllib.request costs one download even on a miss.
     const scripts = {};

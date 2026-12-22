@@ -7,29 +7,7 @@ const catalogue = require("../dist/skulpt-stdlib-groups.json");
 const { groups, scripts, filesByScript } = catalogue;
 const files = Object.assign({}, ...[1, 2, 3, 4].map((i) => require("../dist/skulpt-stdlib-" + i + ".json")));
 
-const osFailure = /^NotImplementedImportError: os is not yet implemented in Skulpt/;
-const documentFailure = /^ExternalError: ReferenceError: document is not defined/;
-const syntaxFailure = /^SyntaxError:/;
-const knownFailures = {
-    python3: {
-        "pythonds.graphs": osFailure,
-        "pythonds.graphs.adjGraph": osFailure,
-        "pythonds.graphs.priorityQueue": osFailure,
-        "test.test_support": syntaxFailure,
-        turtle: documentFailure,
-    },
-    python2: {
-        "pythonds.graphs": osFailure,
-        "pythonds.graphs.adjGraph": osFailure,
-        "pythonds.graphs.priorityQueue": osFailure,
-        "test.ann_module": syntaxFailure,
-        "test.ann_module2": syntaxFailure,
-        "test.ann_module3": syntaxFailure,
-        "test.good_getattr": syntaxFailure,
-        traceback: syntaxFailure,
-        turtle: documentFailure,
-    },
-};
+const { importForTrace } = require("../support/build/stdlib-groups");
 
 // A group script installs the same sources as the numbered chunks, without
 // executing the modules. Give each import a fresh copy of the core index.
@@ -77,15 +55,7 @@ async function run() {
                     return undefined;
                 },
             });
-            try {
-                await Sk.misceval.asyncToPromise(() => Sk.importMainWithBody("main", false, "import " + name, true));
-            } catch (error) {
-                const expectedError = Object.prototype.hasOwnProperty.call(knownFailures[mode], name) ? knownFailures[mode][name] : null;
-                const message = String(error);
-                if (!expectedError || !expectedError.test(message)) {
-                    throw new Error(`${mode} import ${name} failed: ${message}`);
-                }
-            }
+            await importForTrace(Sk, mode, name);
             assert.deepStrictEqual([...missing], [], `${mode} ${name} also read ${[...missing].join(", ")}`);
             assert.deepStrictEqual([...ungrouped], [], `${mode} ${name} read files outside its group: ${[...ungrouped].join(", ")}`);
         }

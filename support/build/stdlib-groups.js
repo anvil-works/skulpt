@@ -50,6 +50,10 @@ async function traceImport(coreScript, mode, name, files, allFiles, reads) {
             return undefined;
         },
     });
+    await importForTrace(Sk, mode, name);
+}
+
+async function importForTrace(Sk, mode, name) {
     try {
         await Sk.misceval.asyncToPromise(() =>
             Sk.importMainWithBody("main", false, "import " + name, true)
@@ -65,7 +69,8 @@ async function traceImport(coreScript, mode, name, files, allFiles, reads) {
 
 // Trace each module's startup imports in an isolated Skulpt runtime to find
 // all non-core stdlib files it reads, even when they come from different chunks.
-module.exports = async function stdlibGroups(files, coreFiles = {}, coreFile = "dist/skulpt.min.js") {
+async function stdlibGroups(files, coreFiles) {
+    const coreFile = "dist/skulpt.min.js";
     const paths = new Map();
     for (const [filePath, source] of Object.entries(files)) {
         if (source.startsWith("import _sk_fail")) {
@@ -86,4 +91,6 @@ module.exports = async function stdlibGroups(files, coreFiles = {}, coreFile = "
         groups[name] = [...reads].sort();
     }
     return { groups, paths };
-};
+}
+
+module.exports = { stdlibGroups, importForTrace };
