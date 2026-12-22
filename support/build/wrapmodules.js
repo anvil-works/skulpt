@@ -208,12 +208,13 @@ const group3Paths = new Set(["src/lib/dataclasses.py", "src/lib/copy.py", "src/l
 
 // The host can include a script after skulpt-stdlib.js at startup or load it
 // when Sk.read first asks for the module. Only Python imports execute the code.
-function writeImportGroups(files) {
-    const { groups, imports, paths } = require("./stdlib-groups")(files);
+async function writeImportGroups(coreFiles, files) {
+    const { groups, paths } = await require("./stdlib-groups")(files, coreFiles);
     // Skulpt reads a package before asking for its child. Keep each package
     // together so importing urllib.request costs one download even on a miss.
     const scripts = {};
     const filesByScript = {};
+    fs.rmSync("dist/skulpt-stdlib", { recursive: true, force: true });
     fs.mkdirSync("dist/skulpt-stdlib", { recursive: true });
     const packages = new Map();
     for (const name of Object.keys(groups)) {
@@ -240,12 +241,13 @@ function writeImportGroups(files) {
             scripts[name] = { path: paths.get(name), src };
         }
     }
-    fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify({ groups, imports, scripts, filesByScript }, null, 2) + "\n");
+    fs.writeFileSync("dist/skulpt-stdlib-groups.json", JSON.stringify({ groups, scripts, filesByScript }, null, 2) + "\n");
 }
 
-function loadSkulptFastSlow(ret, name, outfile) {
+async function loadSkulptFastSlow(ret, name, outfile) {
     const retFiles = ret.files;
     const fastFiles = {};
+    const coreFiles = {};
     const group1 = {};
     const group2 = {};
     const group3 = {};
@@ -253,6 +255,7 @@ function loadSkulptFastSlow(ret, name, outfile) {
     for (let filename in retFiles) {
         if (group0Paths.has(filename)) {
             fastFiles[filename] = retFiles[filename];
+            coreFiles[filename] = retFiles[filename];
         } else if (group1Paths.has(filename)) {
             group1[filename] = retFiles[filename];
             fastFiles[filename] = 1;
@@ -267,7 +270,7 @@ function loadSkulptFastSlow(ret, name, outfile) {
             fastFiles[filename] = 4;
         }
     }
-    writeImportGroups({ ...group1, ...group2, ...group3, ...slowFiles });
+    await writeImportGroups(coreFiles, { ...group1, ...group2, ...group3, ...slowFiles });
     const contents = "Sk." + name + "={files: " + JSON.stringify(fastFiles, null, 2) + "}";
     fs.writeFileSync(outfile, contents, "utf8");
     fs.writeFileSync("dist/skulpt-stdlib-1.json", JSON.stringify(group1, null, 2), "utf8");
@@ -283,7 +286,7 @@ async function buildJsonFile(name, dirs, exts, outfile, options) {
     await processDirectories(dirs, exts, ret, options);
 
     if (outfile.startsWith("dist") && options.production) {
-        loadSkulptFastSlow(ret, name, outfile);
+        await loadSkulptFastSlow(ret, name, outfile);
     } else {
         fs.writeFileSync(outfile, "Sk." + name + "=" + JSON.stringify(ret, null, 2), "utf8");
     }
@@ -334,6 +337,7 @@ async function main() {
 
 main().catch((e) => {
     console.error(e);
+    process.exitCode = 1;
 });
 
 /**
