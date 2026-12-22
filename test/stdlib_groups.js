@@ -1,35 +1,38 @@
 const assert = require("assert");
 require("../support/run/require-skulpt").requireSkulpt(false);
 require("../dist/skulpt-stdlib.js");
-const { groups } = require("../dist/skulpt-stdlib-groups.json");
+const catalogue = require("../dist/skulpt-stdlib-groups.json");
+const { groups } = catalogue;
 const files = Object.assign({}, ...[1, 2, 3, 4].map((i) => require("../dist/skulpt-stdlib-" + i + ".json")));
 
-// Check the actual reads of each import against its predicted group.
+const { importForTrace } = require("../support/build/stdlib-groups");
+
+// Check the built catalogue with the real core index and numbered chunks.
 // importMainWithBody resets sys.modules between imports.
 async function run() {
-    for (const name of Object.keys(groups)) {
-        // The graph package requires os, turtle needs a browser document,
-        // and test.test_support contains Python 2 syntax.
-        if (name.startsWith("pythonds.graphs") || name === "turtle" || name === "test.test_support") {
-            continue;
+    for (const [name, paths] of Object.entries(groups)) {
+        const groupFiles = new Set(paths);
+        for (const mode of ["python3", "python2"]) {
+            const ungrouped = new Set();
+            Sk.configure({
+                __future__: Sk[mode],
+                output() {},
+                read(path) {
+                    if (Object.prototype.hasOwnProperty.call(files, path) && !groupFiles.has(path)) {
+                        ungrouped.add(path);
+                    }
+                    if (typeof Sk.builtinFiles.files[path] === "string") {
+                        return Sk.builtinFiles.files[path];
+                    }
+                    if (Object.prototype.hasOwnProperty.call(files, path)) {
+                        return files[path];
+                    }
+                    return undefined;
+                },
+            });
+            await importForTrace(Sk, mode, name);
+            assert.deepStrictEqual([...ungrouped], [], `${mode} ${name} read files outside its group: ${[...ungrouped].join(", ")}`);
         }
-        const available = new Set(groups[name]);
-        const missing = new Set();
-        Sk.configure({
-            __future__: Sk.python3,
-            output() {},
-            read(path) {
-                if (typeof Sk.builtinFiles.files[path] === "string") {
-                    return Sk.builtinFiles.files[path];
-                }
-                if (files[path] !== undefined && !available.has(path)) {
-                    missing.add(path);
-                }
-                return files[path];
-            },
-        });
-        await Sk.misceval.asyncToPromise(() => Sk.importMainWithBody("main", false, "import " + name, true));
-        assert.deepStrictEqual([...missing], [], name + " also read " + [...missing].join(", "));
     }
 }
 
