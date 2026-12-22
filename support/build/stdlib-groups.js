@@ -90,7 +90,7 @@ async function stdlibGroups(files, coreFiles) {
         await traceImport(coreScript, "python2", name, files, allFiles, reads);
         groups[name] = [...reads].sort();
     }
-    return { groups };
+    return { groups, paths };
 }
 
 module.exports = { stdlibGroups, importForTrace };
